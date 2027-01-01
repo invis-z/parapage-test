@@ -1,0 +1,28 @@
+#!/bin/bash
+# Push all immutable tags first, then move the three :latest tags together.
+# The names come from versions.sh.
+set -euo pipefail
+
+# The first upload creates the package, and GHCR can refuse the next one until
+# that has settled.
+retry() {
+  for wait in 15 30 60; do
+    "$@" && return
+    echo "Upload failed, trying again in ${wait}s"
+    sleep "$wait"
+  done
+  "$@"
+}
+
+mirror() { # <source> <immutable tag>
+  retry docker buildx imagetools create --tag "$2" \
+    --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL:-}/${GITHUB_REPOSITORY:-}" "$1"
+}
+
+retry docker push -q "$APP"
+mirror "$MONGO_SRC" "$MONGO"
+mirror "$VALKEY_SRC" "$VALKEY"
+
+retry docker buildx imagetools create --tag "$MONGO_REPO:latest" "$MONGO"
+retry docker buildx imagetools create --tag "$VALKEY_REPO:latest" "$VALKEY"
+retry docker buildx imagetools create --tag "$APP_REPO:latest" "$APP"

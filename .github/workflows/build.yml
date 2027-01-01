@@ -1,0 +1,105 @@
+name: Build
+
+on:
+  push:
+    branches-ignore: ["dependabot/**"] # These run as pull requests
+    paths:
+      - Dockerfile
+      - databases/**
+      - patches/**
+      - ci/**
+      - .github/workflows/build.yml
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash # Also stops when something inside a pipe fails
+
+jobs:
+  check:
+    name: Check scripts
+    if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck ci/*.sh port/*.sh
+
+  build:
+    name: Build, test, publish
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Sets APP, MONGO, VALKEY and so on for all steps below
+      - name: Look up versions
+        run: ci/versions.sh | tee -a "$GITHUB_ENV"
+
+      - name: Build Overleaf, unless this version exists
+        run: docker pull -q "$APP" || ci/build-app.sh "$APP"
+
+      - name: Install the browser tests
+        run: npm ci --prefix ci/e2e
+
+      - name: Test
+        run: ci/test-stack.sh
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        run: ci/publish.sh
+
+  record:
+    name: Note the MongoDB version
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: ci/record-mongo.sh
+
+  merge:
+    name: Merge Dependabot's update
+    needs: build
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # Fails if anyone else has changed the pull request; then a human decides
+      - uses: dependabot/fetch-metadata@v3
+
+      - name: Merge what was tested
+        run: gh pr merge "$PR" --squash --match-head-commit "$TESTED"
+        env:
+          PR: ${{ github.event.pull_request.html_url }}
+          TESTED: ${{ github.event.pull_request.head.sha }}
+
+      # GitHub starts no run for a merge by its own token, except when asked
+      - name: Publish it
+        run: gh workflow run build.yml --ref "${{ github.base_ref }}"
