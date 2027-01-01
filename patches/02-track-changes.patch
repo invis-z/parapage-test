@@ -1,0 +1,642 @@
+From 250de93cd178458c36eeb0a177a88b91aa06f292 Mon Sep 17 00:00:00 2001
+From: Holger Huo <50446405+HolgerHuo@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:17:51 +0800
+Subject: [PATCH 2/4] feat(web): add review and comment threads
+
+Add the CE track-changes module with thread creation, editing, resolution, reopening, deletion, and route registration, plus focused controller tests.
+---
+ services/web/config/settings.defaults.js      |   1 +
+ .../app/src/TrackChangesController.mjs        | 271 ++++++++++++++++++
+ .../app/src/TrackChangesRouter.mjs            |  76 +++++
+ services/web/modules/track-changes/index.mjs  |   6 +
+ .../test/unit/TrackChangesController.test.mjs | 235 +++++++++++++++
+ 5 files changed, 589 insertions(+)
+ create mode 100644 services/web/modules/track-changes/app/src/TrackChangesController.mjs
+ create mode 100644 services/web/modules/track-changes/app/src/TrackChangesRouter.mjs
+ create mode 100644 services/web/modules/track-changes/index.mjs
+ create mode 100644 services/web/modules/track-changes/test/unit/TrackChangesController.test.mjs
+
+diff --git a/services/web/config/settings.defaults.js b/services/web/config/settings.defaults.js
+index 076739f..2c01834 100644
+--- a/services/web/config/settings.defaults.js
++++ b/services/web/config/settings.defaults.js
+@@ -1109,6 +1109,7 @@ module.exports = {
+     'server-ce-scripts',
+     'user-activate',
+     'sandboxed-compiles',
++    'track-changes',
+   ],
+   viewIncludes: {},
+ 
+diff --git a/services/web/modules/track-changes/app/src/TrackChangesController.mjs b/services/web/modules/track-changes/app/src/TrackChangesController.mjs
+new file mode 100644
+index 0000000..0f43d7b
+--- /dev/null
++++ b/services/web/modules/track-changes/app/src/TrackChangesController.mjs
+@@ -0,0 +1,271 @@
++import ChatApiHandler from '../../../../app/src/Features/Chat/ChatApiHandler.mjs'
++import ChatManager from '../../../../app/src/Features/Chat/ChatManager.mjs'
++import AuthorizationManager from '../../../../app/src/Features/Authorization/AuthorizationManager.mjs'
++import TokenAccessHandler from '../../../../app/src/Features/TokenAccess/TokenAccessHandler.mjs'
++import HttpErrorHandler from '../../../../app/src/Features/Errors/HttpErrorHandler.mjs'
++import EditorRealTimeController from '../../../../app/src/Features/Editor/EditorRealTimeController.mjs'
++import SessionManager from '../../../../app/src/Features/Authentication/SessionManager.mjs'
++import UserInfoManager from '../../../../app/src/Features/User/UserInfoManager.mjs'
++import UserInfoController from '../../../../app/src/Features/User/UserInfoController.mjs'
++import DocstoreManager from '../../../../app/src/Features/Docstore/DocstoreManager.mjs'
++import DocumentUpdaterHandler from '../../../../app/src/Features/DocumentUpdater/DocumentUpdaterHandler.mjs'
++import { Project } from '../../../../app/src/models/Project.mjs'
++import { parseReq, z, zz } from '../../../../app/src/infrastructure/Validation.mjs'
++import pLimit from 'p-limit'
++
++const acceptChangesSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++    doc_id: zz.objectId(),
++  }),
++})
++
++const getThreadsSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++  }),
++})
++
++const sendCommentSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++    thread_id: zz.objectId(),
++  }),
++})
++
++const editMessageSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++    thread_id: zz.objectId(),
++    message_id: zz.objectId(),
++  }),
++})
++
++const deleteMessageSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++    thread_id: zz.objectId(),
++    message_id: zz.objectId(),
++  }),
++})
++
++const resolveThreadSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++    doc_id: zz.objectId(),
++    thread_id: zz.objectId(),
++  }),
++})
++
++const reopenThreadSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++    doc_id: zz.objectId(),
++    thread_id: zz.objectId(),
++  }),
++})
++
++const deleteThreadSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++    doc_id: zz.objectId(),
++    thread_id: zz.objectId(),
++  }),
++})
++
++const trackChangesSchema = z.object({
++  params: z.strictObject({
++    project_id: zz.objectId(),
++  }),
++  body: z.object({
++    on_for: z.record(z.string(), z.boolean()).optional(),
++    on_for_guests: z.boolean().optional(),
++  }),
++})
++
++const TrackChangesController = {
++  async trackChanges(req, res, next) {
++    try {
++      const { params, body } = parseReq(req, trackChangesSchema, {
++        logOnly: true,
++      })
++      const { project_id } = params
++      // The review panel sends the complete member map. Merge it with stored
++      // per-user settings so a one-member toggle does not drop other members.
++      const project = await Project.findById(project_id, { track_changes: 1 }).lean()
++      const storedState = project?.track_changes instanceof Object ? project.track_changes : {}
++      const { __guests__: storedGuests, ...storedMembers } = storedState
++      const state = { ...storedMembers, ...(body.on_for || {}) }
++      const guests = body.on_for_guests ?? storedGuests
++      if (guests === true) {
++        state.__guests__ = true
++      } else {
++        delete state.__guests__
++      }
++      await Project.updateOne({ _id: project_id }, { track_changes: state }).exec()
++      EditorRealTimeController.emitToRoom(project_id, 'toggle-track-changes', state)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async acceptChanges(req, res, next) {
++    try {
++      const { params } = parseReq(req, acceptChangesSchema)
++      const { project_id, doc_id } = params
++      const change_ids = req.body.change_ids
++      EditorRealTimeController.emitToRoom(project_id, 'accept-changes', doc_id, change_ids)
++      await DocumentUpdaterHandler.promises.acceptChanges(project_id, doc_id, change_ids)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async getAllRanges(req, res, next) {
++    try {
++      const { project_id } = req.params
++      // document-updater only knows the docs loaded in Redis. Flush them to
++      // docstore (without unloading) and read every non-deleted doc from there.
++      await DocumentUpdaterHandler.promises.flushProjectToMongo(project_id)
++      const docs = await DocstoreManager.promises.getAllRanges(project_id)
++      res.json(docs.map(doc => ({ id: doc._id, ranges: doc.ranges ?? {} })))
++    } catch (err) {
++      next(err)
++    }
++  },
++  async getChangesUsers(req, res, next) {
++// This route was previously used by the frontend to retrieve names of users who made changes or comments.
++// review-panel-new no longer needs this for comments, but still relies on it for changes -
++// although the frontend knows the names of the current owner and members, it depends on the data
++// provided here to assign names to authors who have left the project but still have unaccepted changes.
++    try {
++      const { project_id } = req.params
++      // docstore misses the changes still in the document updater
++      await DocumentUpdaterHandler.promises.flushProjectToMongo(project_id)
++      const memberIds = await DocstoreManager.promises.getTrackedChangesUserIds(project_id)
++      const limit = pLimit(3)
++      const users = await Promise.all(
++        memberIds.map(memberId =>
++          limit(async () => {
++            const user = await UserInfoManager.promises.getPersonalInfo(memberId)
++            return UserInfoController.formatPersonalInfo(user)
++          })
++        )
++      )
++      res.json(users)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async getThreads(req, res, next) {
++    try {
++      const { params } = parseReq(req, getThreadsSchema)
++      const { project_id } = params
++      const messages = await ChatApiHandler.promises.getThreads(project_id)
++      await ChatManager.promises.injectUserInfoIntoThreads(messages)
++      res.json(messages)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async sendComment(req, res, next) {
++    try {
++      const { params } = parseReq(req, sendCommentSchema)
++      const { project_id, thread_id } = params
++      const { content } = req.body
++      const user_id = SessionManager.getLoggedInUserId(req.session)
++      if (!user_id) throw new Error('no logged-in user')
++      const message = await ChatApiHandler.promises.sendComment(project_id, thread_id, user_id, content)
++      const user = await UserInfoManager.promises.getPersonalInfo(user_id)
++      message.user = UserInfoController.formatPersonalInfo(user)
++      EditorRealTimeController.emitToRoom(project_id, 'new-comment', thread_id, message)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async editMessage(req, res, next) {
++    try {
++      const { params } = parseReq(req, editMessageSchema)
++      const { project_id, thread_id, message_id } = params
++      const { content } = req.body
++      const user_id = SessionManager.getLoggedInUserId(req.session)
++      if (!user_id) throw new Error('no logged-in user')
++      await ChatApiHandler.promises.editMessage(project_id, thread_id, message_id, user_id, content)
++      EditorRealTimeController.emitToRoom(project_id, 'edit-message', thread_id, message_id, content)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async deleteMessage(req, res, next) {
++    try {
++      const { params } = parseReq(req, deleteMessageSchema)
++      const { project_id, thread_id, message_id } = params
++      const user_id = SessionManager.getLoggedInUserId(req.session)
++      const token = TokenAccessHandler.getRequestToken(req, project_id)
++      // Reviewers may only delete their own messages, like the review panel
++      if (!(await AuthorizationManager.promises.canUserWriteProjectContent(user_id, project_id, token))) {
++        const message = await ChatApiHandler.promises.getThreadMessage(project_id, thread_id, message_id)
++        if (message.user_id !== user_id) {
++          return HttpErrorHandler.forbidden(req, res)
++        }
++      }
++      await ChatApiHandler.promises.deleteMessage(project_id, thread_id, message_id)
++      EditorRealTimeController.emitToRoom(project_id, 'delete-message', thread_id, message_id)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async resolveThread(req, res, next) {
++    try {
++      const { params } = parseReq(req, resolveThreadSchema)
++      const { project_id, doc_id, thread_id } = params
++      const user_id = SessionManager.getLoggedInUserId(req.session)
++      if (!user_id) return HttpErrorHandler.forbidden(req, res)
++      const user = await UserInfoManager.promises.getPersonalInfo(user_id)
++      await ChatApiHandler.promises.resolveThread(project_id, thread_id, user_id)
++      EditorRealTimeController.emitToRoom(
++        project_id,
++        'resolve-thread',
++        thread_id,
++        UserInfoController.formatPersonalInfo(user)
++      )
++      await DocumentUpdaterHandler.promises.resolveThread(project_id, doc_id, thread_id, user_id)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async reopenThread(req, res, next) {
++    try {
++      const { params } = parseReq(req, reopenThreadSchema)
++      const { project_id, doc_id, thread_id } = params
++      const user_id = SessionManager.getLoggedInUserId(req.session)
++      if (!user_id) return HttpErrorHandler.forbidden(req, res)
++      await ChatApiHandler.promises.reopenThread(project_id, thread_id)
++      EditorRealTimeController.emitToRoom(project_id, 'reopen-thread', thread_id)
++      await DocumentUpdaterHandler.promises.reopenThread(project_id, doc_id, thread_id, user_id)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++  async deleteThread(req, res, next) {
++    try {
++      const { params } = parseReq(req, deleteThreadSchema)
++      const { project_id, doc_id, thread_id } = params
++      // signed-out editors (link sharing) have no id; document-updater rejects null
++      const user_id = SessionManager.getLoggedInUserId(req.session) ?? undefined
++      await ChatApiHandler.promises.deleteThread(project_id, thread_id)
++      EditorRealTimeController.emitToRoom(project_id, 'delete-thread', thread_id)
++      await DocumentUpdaterHandler.promises.deleteThread(project_id, doc_id, thread_id, user_id)
++      res.sendStatus(204)
++    } catch (err) {
++      next(err)
++    }
++  },
++}
++
++export default TrackChangesController
+diff --git a/services/web/modules/track-changes/app/src/TrackChangesRouter.mjs b/services/web/modules/track-changes/app/src/TrackChangesRouter.mjs
+new file mode 100644
+index 0000000..d57a2b9
+--- /dev/null
++++ b/services/web/modules/track-changes/app/src/TrackChangesRouter.mjs
+@@ -0,0 +1,76 @@
++import logger from '@overleaf/logger'
++import AuthorizationMiddleware from '../../../../app/src/Features/Authorization/AuthorizationMiddleware.mjs'
++import TrackChangesController from './TrackChangesController.mjs'
++
++export default {
++  apply(webRouter) {
++    logger.debug({}, 'Init track-changes router')
++
++    webRouter.post(
++      '/project/:project_id/track_changes',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanWriteProjectContent,
++      TrackChangesController.trackChanges
++    )
++    webRouter.post(
++      '/project/:project_id/doc/:doc_id/changes/accept',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanWriteProjectContent,
++      TrackChangesController.acceptChanges
++    )
++    webRouter.get(
++      '/project/:project_id/ranges',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanReadProject,
++      TrackChangesController.getAllRanges
++    )
++    webRouter.get(
++      '/project/:project_id/changes/users',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanReadProject,
++      TrackChangesController.getChangesUsers
++    )
++    webRouter.get(
++      '/project/:project_id/threads',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanReadProject,
++      TrackChangesController.getThreads
++    )
++    webRouter.post(
++      '/project/:project_id/thread/:thread_id/messages',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanWriteOrReviewProjectContent,
++      TrackChangesController.sendComment
++    )
++    webRouter.post(
++      '/project/:project_id/thread/:thread_id/messages/:message_id/edit',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanWriteOrReviewProjectContent,
++      TrackChangesController.editMessage
++    )
++    webRouter.delete(
++      '/project/:project_id/thread/:thread_id/messages/:message_id',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanWriteOrReviewProjectContent,
++      TrackChangesController.deleteMessage
++    )
++    webRouter.post(
++      '/project/:project_id/doc/:doc_id/thread/:thread_id/resolve',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanDeleteOrResolveThread,
++      TrackChangesController.resolveThread
++    )
++    webRouter.post(
++      '/project/:project_id/doc/:doc_id/thread/:thread_id/reopen',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanDeleteOrResolveThread,
++      TrackChangesController.reopenThread
++    )
++    webRouter.delete(
++      '/project/:project_id/doc/:doc_id/thread/:thread_id',
++      AuthorizationMiddleware.blockRestrictedUserFromProject,
++      AuthorizationMiddleware.ensureUserCanDeleteOrResolveThread,
++      TrackChangesController.deleteThread
++    )
++  }
++}
+diff --git a/services/web/modules/track-changes/index.mjs b/services/web/modules/track-changes/index.mjs
+new file mode 100644
+index 0000000..917032c
+--- /dev/null
++++ b/services/web/modules/track-changes/index.mjs
+@@ -0,0 +1,6 @@
++import TrackChangesRouter from './app/src/TrackChangesRouter.mjs'
++import ProjectEditorHandler from '../../app/src/Features/Project/ProjectEditorHandler.mjs'
++
++ProjectEditorHandler.trackChangesAvailable = true
++const TrackChangesModule = { router: TrackChangesRouter }
++export default TrackChangesModule
+diff --git a/services/web/modules/track-changes/test/unit/TrackChangesController.test.mjs b/services/web/modules/track-changes/test/unit/TrackChangesController.test.mjs
+new file mode 100644
+index 0000000..9e5213e
+--- /dev/null
++++ b/services/web/modules/track-changes/test/unit/TrackChangesController.test.mjs
+@@ -0,0 +1,235 @@
++import assert from 'node:assert/strict'
++import { beforeEach, describe, it, vi } from 'vitest'
++import sinon from 'sinon'
++
++const MODULE_PATH = '../../app/src/TrackChangesController.mjs'
++
++const projectId = '507f191e810c19729de860ea'
++const docId = '507f191e810c19729de860eb'
++const threadId = '507f191e810c19729de860ec'
++const messageId = '507f191e810c19729de860ed'
++const userId = '507f191e810c19729de860ee'
++
++describe('TrackChangesController', () => {
++  beforeEach(async ctx => {
++    ctx.ChatApiHandler = { promises: {} }
++    ctx.ChatManager = { promises: {} }
++    ctx.AuthorizationManager = { promises: {} }
++    ctx.TokenAccessHandler = { getRequestToken: sinon.stub().returns(null) }
++    ctx.HttpErrorHandler = { forbidden: sinon.stub() }
++    ctx.EditorRealTimeController = { emitToRoom: sinon.stub() }
++    ctx.SessionManager = { getLoggedInUserId: sinon.stub().returns(userId) }
++    ctx.UserInfoManager = { promises: {} }
++    ctx.UserInfoController = { formatPersonalInfo: sinon.stub().returns({ id: userId }) }
++    ctx.DocstoreManager = { promises: {} }
++    ctx.DocumentUpdaterHandler = { promises: {} }
++    ctx.Project = { findById: sinon.stub(), updateOne: sinon.stub() }
++    ctx.next = sinon.stub()
++    ctx.res = {
++      json: sinon.stub(),
++      sendStatus: sinon.stub(),
++    }
++
++    vi.doMock('../../../../app/src/Features/Chat/ChatApiHandler.mjs', () => ({
++      default: ctx.ChatApiHandler,
++    }))
++    vi.doMock('../../../../app/src/Features/Chat/ChatManager.mjs', () => ({
++      default: ctx.ChatManager,
++    }))
++    vi.doMock('../../../../app/src/Features/Authorization/AuthorizationManager.mjs', () => ({
++      default: ctx.AuthorizationManager,
++    }))
++    vi.doMock('../../../../app/src/Features/TokenAccess/TokenAccessHandler.mjs', () => ({
++      default: ctx.TokenAccessHandler,
++    }))
++    vi.doMock('../../../../app/src/Features/Errors/HttpErrorHandler.mjs', () => ({
++      default: ctx.HttpErrorHandler,
++    }))
++    vi.doMock('../../../../app/src/Features/Editor/EditorRealTimeController.mjs', () => ({
++      default: ctx.EditorRealTimeController,
++    }))
++    vi.doMock('../../../../app/src/Features/Authentication/SessionManager.mjs', () => ({
++      default: ctx.SessionManager,
++    }))
++    vi.doMock('../../../../app/src/Features/User/UserInfoManager.mjs', () => ({
++      default: ctx.UserInfoManager,
++    }))
++    vi.doMock('../../../../app/src/Features/User/UserInfoController.mjs', () => ({
++      default: ctx.UserInfoController,
++    }))
++    vi.doMock('../../../../app/src/Features/Docstore/DocstoreManager.mjs', () => ({
++      default: ctx.DocstoreManager,
++    }))
++    vi.doMock('../../../../app/src/Features/DocumentUpdater/DocumentUpdaterHandler.mjs', () => ({
++      default: ctx.DocumentUpdaterHandler,
++    }))
++    vi.doMock('../../../../app/src/models/Project.mjs', () => ({
++      Project: ctx.Project,
++    }))
++    vi.doMock('p-limit', () => ({ default: () => fn => fn() }))
++
++    ctx.controller = (await import(MODULE_PATH)).default
++  })
++
++  it('loads and enriches project threads', async ctx => {
++    const threads = { [threadId]: { messages: [] } }
++    ctx.ChatApiHandler.promises.getThreads = sinon.stub().resolves(threads)
++    ctx.ChatManager.promises.injectUserInfoIntoThreads = sinon.stub().resolves()
++
++    await ctx.controller.getThreads(
++      { params: { project_id: projectId } },
++      ctx.res,
++      ctx.next
++    )
++
++    sinon.assert.calledWithExactly(ctx.ChatApiHandler.promises.getThreads, projectId)
++    sinon.assert.calledWithExactly(
++      ctx.ChatManager.promises.injectUserInfoIntoThreads,
++      threads
++    )
++    sinon.assert.calledWithExactly(ctx.res.json, threads)
++    sinon.assert.notCalled(ctx.next)
++  })
++
++  it('merges the review panel track-changes state and broadcasts it', async ctx => {
++    ctx.Project.findById = sinon.stub().returns({
++      lean: sinon.stub().resolves({
++        track_changes: {
++          [userId]: false,
++          other_user: true,
++          __guests__: false,
++        },
++      }),
++    })
++    ctx.Project.updateOne = sinon.stub().returns({
++      exec: sinon.stub().resolves(),
++    })
++
++    await ctx.controller.trackChanges(
++      {
++        params: { project_id: projectId },
++        body: {
++          on_for: { [userId]: true },
++          on_for_guests: true,
++        },
++      },
++      ctx.res,
++      ctx.next
++    )
++
++    sinon.assert.calledWithExactly(
++      ctx.Project.updateOne,
++      { _id: projectId },
++      {
++        track_changes: {
++          other_user: true,
++          [userId]: true,
++          __guests__: true,
++        },
++      }
++    )
++    sinon.assert.calledWithExactly(
++      ctx.EditorRealTimeController.emitToRoom,
++      projectId,
++      'toggle-track-changes',
++      {
++        other_user: true,
++        [userId]: true,
++        __guests__: true,
++      }
++    )
++    sinon.assert.calledWithExactly(ctx.res.sendStatus, 204)
++    sinon.assert.notCalled(ctx.next)
++  })
++
++  it('sends a comment and emits the current socket event', async ctx => {
++    const message = { id: messageId, user_id: userId }
++    const user = { _id: userId }
++    ctx.ChatApiHandler.promises.sendComment = sinon.stub().resolves(message)
++    ctx.UserInfoManager.promises.getPersonalInfo = sinon.stub().resolves(user)
++
++    await ctx.controller.sendComment(
++      {
++        params: { project_id: projectId, thread_id: threadId },
++        body: { content: 'Please review this paragraph' },
++        session: {},
++      },
++      ctx.res,
++      ctx.next
++    )
++
++    sinon.assert.calledWithExactly(
++      ctx.ChatApiHandler.promises.sendComment,
++      projectId,
++      threadId,
++      userId,
++      'Please review this paragraph'
++    )
++    sinon.assert.calledWithExactly(ctx.UserInfoManager.promises.getPersonalInfo, userId)
++    sinon.assert.calledWithExactly(ctx.UserInfoController.formatPersonalInfo, user)
++    sinon.assert.calledWithExactly(
++      ctx.EditorRealTimeController.emitToRoom,
++      projectId,
++      'new-comment',
++      threadId,
++      message
++    )
++    sinon.assert.calledWithExactly(ctx.res.sendStatus, 204)
++    sinon.assert.notCalled(ctx.next)
++  })
++
++  it('resolves a thread in chat and document-updater', async ctx => {
++    const user = { _id: userId }
++    ctx.ChatApiHandler.promises.resolveThread = sinon.stub().resolves()
++    ctx.DocumentUpdaterHandler.promises.resolveThread = sinon.stub().resolves()
++    ctx.UserInfoManager.promises.getPersonalInfo = sinon.stub().resolves(user)
++
++    await ctx.controller.resolveThread(
++      {
++        params: { project_id: projectId, doc_id: docId, thread_id: threadId },
++        body: {},
++        session: {},
++      },
++      ctx.res,
++      ctx.next
++    )
++
++    sinon.assert.calledWithExactly(
++      ctx.ChatApiHandler.promises.resolveThread,
++      projectId,
++      threadId,
++      userId
++    )
++    sinon.assert.calledWithExactly(
++      ctx.DocumentUpdaterHandler.promises.resolveThread,
++      projectId,
++      docId,
++      threadId,
++      userId
++    )
++    sinon.assert.calledWithExactly(
++      ctx.EditorRealTimeController.emitToRoom,
++      projectId,
++      'resolve-thread',
++      threadId,
++      { id: userId }
++    )
++    sinon.assert.calledWithExactly(ctx.res.sendStatus, 204)
++    sinon.assert.notCalled(ctx.next)
++  })
++
++  it('rejects malformed route ids before calling downstream services', async ctx => {
++    ctx.ChatApiHandler.promises.getThreads = sinon.stub()
++
++    await ctx.controller.getThreads(
++      { params: { project_id: '../etc' } },
++      ctx.res,
++      ctx.next
++    )
++
++    sinon.assert.calledOnce(ctx.next)
++    assert.equal(ctx.next.firstCall.args[0]?.name, 'InvalidParamsError')
++    sinon.assert.notCalled(ctx.ChatApiHandler.promises.getThreads)
++    sinon.assert.notCalled(ctx.res.json)
++  })
++})

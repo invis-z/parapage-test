@@ -1,0 +1,1937 @@
+From a1d74a8094f66d68ba92b9d94283b24d166c771c Mon Sep 17 00:00:00 2001
+From: Holger Huo <50446405+HolgerHuo@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:17:43 +0800
+Subject: [PATCH 1/4] feat(clsi): add sandboxed compiles and image catalog
+
+Original: lcpu-club/overleaf commit 72d2882, by Holger Huo.
+
+Adapted for Overleaf 6.4.2 by an LLM coding assistant, not by the original
+author. Changes to DockerRunner.js:
+- use getLastUse from CompileState.js, as LastProjectAccess.js was removed
+- add computeLoadFactor, which CLSI now requires
+- take the memory limit from memoryLimitBytes, without swap
+- set NetworkMode to none
+- call the containerEnvironment and containerOptions module hooks
+
+Instead of the original's own image settings, this takes the web module from
+ayaka-notes/ayakaleaf-pro tag pro-v6.3.0, unmodified. It uses the names from
+Overleaf's Toolkit (TEX_LIVE_DOCKER_IMAGE, ALL_TEX_LIVE_DOCKER_IMAGES), and
+Overleaf's settings and ProjectOptionsHandler stay untouched.
+---
+ services/clsi/app/js/DockerLockManager.js     |  113 ++
+ services/clsi/app/js/DockerRunner.js          |  667 +++++++++++
+ services/clsi/seccomp/clsi-profile.json       | 1041 +++++++++++++++++
+ services/web/config/settings.defaults.js      |    1 +
+ .../web/modules/sandboxed-compiles/index.mjs  |   48 +
+ 5 files changed, 1870 insertions(+)
+ create mode 100644 services/clsi/app/js/DockerLockManager.js
+ create mode 100644 services/clsi/app/js/DockerRunner.js
+ create mode 100644 services/clsi/seccomp/clsi-profile.json
+ create mode 100644 services/web/modules/sandboxed-compiles/index.mjs
+
+diff --git a/services/clsi/app/js/DockerLockManager.js b/services/clsi/app/js/DockerLockManager.js
+new file mode 100644
+index 0000000..bab84aa
+--- /dev/null
++++ b/services/clsi/app/js/DockerLockManager.js
+@@ -0,0 +1,113 @@
++// TODO: This file was created by bulk-decaffeinate.
++// Fix any style issues and re-enable lint.
++/*
++ * decaffeinate suggestions:
++ * DS101: Remove unnecessary use of Array.from
++ * DS102: Remove unnecessary code created because of implicit returns
++ * DS207: Consider shorter variations of null checks
++ * Full docs: https://github.com/decaffeinate/decaffeinate/blob/master/docs/suggestions.md
++ */
++import logger from '@overleaf/logger'
++
++let LockManager
++
++const LockState = {} // locks for docker container operations, by container name
++
++LockManager = {
++  MAX_LOCK_HOLD_TIME: 15000, // how long we can keep a lock
++  MAX_LOCK_WAIT_TIME: 10000, // how long we wait for a lock
++  LOCK_TEST_INTERVAL: 1000, // retry time
++
++  tryLock(key, callback) {
++    let lockValue
++    if (callback == null) {
++      callback = function () {}
++    }
++    const existingLock = LockState[key]
++    if (existingLock != null) {
++      // the lock is already taken, check how old it is
++      const lockAge = Date.now() - existingLock.created
++      if (lockAge < LockManager.MAX_LOCK_HOLD_TIME) {
++        return callback(null, false) // we didn't get the lock, bail out
++      } else {
++        logger.error(
++          { key, lock: existingLock, age: lockAge },
++          'taking old lock by force'
++        )
++      }
++    }
++    // take the lock
++    LockState[key] = lockValue = { created: Date.now() }
++    return callback(null, true, lockValue)
++  },
++
++  getLock(key, callback) {
++    let attempt
++    if (callback == null) {
++      callback = function () {}
++    }
++    const startTime = Date.now()
++    return (attempt = () =>
++      LockManager.tryLock(key, function (error, gotLock, lockValue) {
++        if (error != null) {
++          return callback(error)
++        }
++        if (gotLock) {
++          return callback(null, lockValue)
++        } else if (Date.now() - startTime > LockManager.MAX_LOCK_WAIT_TIME) {
++          const e = new Error('Lock timeout')
++          e.key = key
++          return callback(e)
++        } else {
++          return setTimeout(attempt, LockManager.LOCK_TEST_INTERVAL)
++        }
++      }))()
++  },
++
++  releaseLock(key, lockValue, callback) {
++    if (callback == null) {
++      callback = function () {}
++    }
++    const existingLock = LockState[key]
++    if (existingLock === lockValue) {
++      // lockValue is an object, so we can test by reference
++      delete LockState[key] // our lock, so we can free it
++      return callback()
++    } else if (existingLock != null) {
++      // lock exists but doesn't match ours
++      logger.error(
++        { key, lock: existingLock },
++        'tried to release lock taken by force'
++      )
++      return callback()
++    } else {
++      logger.error(
++        { key, lock: existingLock },
++        'tried to release lock that has gone'
++      )
++      return callback()
++    }
++  },
++
++  runWithLock(key, runner, callback) {
++    if (callback == null) {
++      callback = function () {}
++    }
++    return LockManager.getLock(key, function (error, lockValue) {
++      if (error != null) {
++        return callback(error)
++      }
++      return runner((error1, ...args) =>
++        LockManager.releaseLock(key, lockValue, function (error2) {
++          error = error1 || error2
++          if (error != null) {
++            return callback(error)
++          }
++          return callback(null, ...Array.from(args))
++        })
++      )
++    })
++  },
++}
++
++export default LockManager
+diff --git a/services/clsi/app/js/DockerRunner.js b/services/clsi/app/js/DockerRunner.js
+new file mode 100644
+index 0000000..977f1e9
+--- /dev/null
++++ b/services/clsi/app/js/DockerRunner.js
+@@ -0,0 +1,667 @@
++import { promisify } from 'node:util'
++import Settings from '@overleaf/settings'
++import logger from '@overleaf/logger'
++import Docker from 'dockerode'
++import crypto from 'node:crypto'
++import async from 'async'
++import LockManager from './DockerLockManager.js'
++import { getLastUse } from './CompileState.js'
++import Modules from './Modules.js'
++import Path from 'node:path'
++import _ from 'lodash'
++
++const dockerode = new Docker()
++
++const ONE_HOUR_IN_MS = 60 * 60 * 1000
++logger.debug('using docker runner')
++
++let containerMonitorTimeout
++let containerMonitorInterval
++
++const DockerRunner = {
++  run(
++    projectId,
++    command,
++    directory,
++    image,
++    timeout,
++    environment,
++    compileGroup,
++    cwd,
++    callback
++  ) {
++    command = command.map(arg =>
++      arg.toString().replace('$COMPILE_DIR', '/compile')
++    )
++    if (image == null) {
++      image = Settings.clsi.docker.image
++    }
++
++    if (
++      Settings.clsi.docker.allowedImages &&
++      !Settings.clsi.docker.allowedImages.includes(image)
++    ) {
++      return callback(new Error('image not allowed'))
++    }
++
++    if (
++      Settings.texliveImageNameOveride != null &&
++      !['conversions', 'png2pdf'].includes(compileGroup)
++    ) {
++      image = `${Settings.texliveImageNameOveride}/${Path.basename(image)}`
++    }
++
++    if (compileGroup === 'synctex-output') {
++      // In: directory = '/overleaf/services/clsi/output/projectId-userId/generated-files/buildId'
++      //             directory.split('/').slice(-3) === 'projectId-userId/generated-files/buildId'
++      //  sandboxedCompilesHostDirOutput = '/host/output'
++      // Out:                  directory = '/host/output/projectId-userId/generated-files/buildId'
++      directory = Path.join(
++        Settings.path.sandboxedCompilesHostDirOutput,
++        ...directory.split('/').slice(-3)
++      )
++    } else if (compileGroup === 'png2pdf') {
++      // In:   directory = '/overleaf/services/clsi/cache/projectId'
++      //  sandboxedCompilesHostDirCache = '/host/cache'
++      // Out:                    directory = '/host/cache/projectId'
++      directory = Path.join(
++        Settings.path.sandboxedCompilesHostDirCache,
++        Path.basename(directory)
++      )
++    } else {
++      // In:   directory = '/overleaf/services/clsi/compiles/projectId-userId'
++      //                       Path.basename(directory) === 'projectId-userId'
++      //  sandboxedCompilesHostDirCompiles = '/host/compiles'
++      // Out:                    directory = '/host/compiles/projectId-userId'
++      directory = Path.join(
++        Settings.path.sandboxedCompilesHostDirCompiles,
++        Path.basename(directory)
++      )
++    }
++
++    const volumes = { [directory]: '/compile' }
++    if (
++      compileGroup === 'synctex' ||
++      compileGroup === 'synctex-output' ||
++      compileGroup === 'wordcount'
++    ) {
++      volumes[directory] += ':ro'
++    }
++
++    const options = DockerRunner._getContainerOptions(
++      command,
++      image,
++      volumes,
++      timeout,
++      environment,
++      compileGroup,
++      cwd
++    )
++    const fingerprint = DockerRunner._fingerprintContainer(options)
++    const name = `project-${projectId}-${fingerprint}`
++    options.name = name
++
++    // logOptions = _.clone(options)
++    // logOptions?.HostConfig?.SecurityOpt = "secomp used, removed in logging"
++    logger.debug({ projectId }, 'running docker container')
++    DockerRunner._runAndWaitForContainer(
++      options,
++      volumes,
++      timeout,
++      (error, output) => {
++        if (error && error.statusCode === 500) {
++          logger.debug(
++            { err: error, projectId },
++            'error running container so destroying and retrying'
++          )
++          DockerRunner.destroyContainer(name, null, true, error => {
++            if (error != null) {
++              return callback(error)
++            }
++            DockerRunner._runAndWaitForContainer(
++              options,
++              volumes,
++              timeout,
++              callback,
++              compileGroup
++            )
++          })
++        } else {
++          callback(error, output)
++        }
++      },
++      compileGroup
++    )
++
++    // pass back the container name to allow it to be killed
++    return name
++  },
++
++  kill(containerId, callback) {
++    logger.debug({ containerId }, 'sending kill signal to container')
++    const container = dockerode.getContainer(containerId)
++    container.kill(error => {
++      if (
++        error != null &&
++        error.message != null &&
++        error.message.match(/Cannot kill container .* is not running/)
++      ) {
++        logger.warn(
++          { err: error, containerId },
++          'container not running, continuing'
++        )
++        error = null
++      }
++      if (error != null) {
++        logger.error({ err: error, containerId }, 'error killing container')
++        callback(error)
++      } else {
++        callback()
++      }
++    })
++  },
++
++  // compileGroup trails the callback so existing positional test stubs
++  // (callsArgWith(3, ...)) keep working; omitting it preserves old behaviour.
++  _runAndWaitForContainer(options, volumes, timeout, _callback, compileGroup) {
++    const callback = _.once(_callback)
++    const { name } = options
++
++    let streamEnded = false
++    let containerReturned = false
++    let output = {}
++    let containerExitCode
++
++    function callbackIfFinished() {
++      if (streamEnded && containerReturned) {
++        output.exitCode = containerExitCode
++        callback(null, output)
++      }
++    }
++
++    function attachStreamHandler(error, _output) {
++      if (error != null) {
++        return callback(error)
++      }
++      output = _output
++      streamEnded = true
++      callbackIfFinished()
++    }
++
++    DockerRunner.startContainer(
++      options,
++      volumes,
++      attachStreamHandler,
++      (error, containerId) => {
++        if (error != null) {
++          return callback(error)
++        }
++
++        DockerRunner.waitForContainer(
++          name,
++          timeout,
++          options,
++          (error, exitCode) => {
++            if (error != null) {
++              return callback(error)
++            }
++            if (exitCode === 137) {
++              // exit status from kill -9
++              const err = new Error('terminated')
++              err.terminated = true
++              return callback(err)
++            }
++            if (exitCode === 1 && compileGroup !== 'conversions') {
++              // exit status from chktex (a benign lint exit). Pandoc
++              // 'conversions' also exit 1 for real IO errors, so let those
++              // propagate normally — ConversionManager turns them into a
++              // user-facing 422 with stderr instead of a generic server error.
++              const err = new Error('exited')
++              err.code = exitCode
++              return callback(err)
++            }
++            containerExitCode = exitCode
++            containerReturned = true
++            logger.debug(
++              // The seccomp policy is very large. Avoid logging it. _.omit deep clones.
++              { exitCode, options: _.omit(options, 'HostConfig.SecurityOpt') },
++              'docker container has exited'
++            )
++            callbackIfFinished()
++          }
++        )
++      }
++    )
++  },
++
++  _getContainerOptions(
++    command,
++    image,
++    volumes,
++    timeout,
++    environment,
++    compileGroup,
++    cwd
++  ) {
++    const timeoutInSeconds = timeout / 1000
++
++    for (const hostVol in volumes) {
++      const dockerVol = volumes[hostVol]
++      if (volumes[hostVol].slice(-3).indexOf(':r') === -1) {
++        volumes[hostVol] = `${dockerVol}:rw`
++      }
++    }
++
++    // merge settings and environment parameter
++    let env = {}
++    for (const src of [Settings.clsi.docker.env, environment || {}]) {
++      for (const key in src) {
++        const value = src[key]
++        env[key] = value
++      }
++    }
++    // set the path based on the image year
++    const match = image.match(/:([0-9]+)\.[0-9]+/)
++    // the rolling build does not follow our <year>.<version>.<patch> convention
++    const year = match ? match[1] : 'rolling'
++
++    env.PATH = `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/texlive/${year}/bin/x86_64-linux/`
++    env = Modules.applySync('containerEnvironment', env, { image })
++    let options = {
++      Cmd: command,
++      Image: image,
++      WorkingDir: cwd ? Path.posix.join('/compile', cwd) : '/compile',
++      NetworkDisabled: true,
++      User: Settings.clsi.docker.user,
++      Env: Object.entries(env).map(([key, value]) => `${key}=${value}`),
++      HostConfig: {
++        // Memory only takes effect inside HostConfig
++        Memory: Settings.clsi.docker.memoryLimitBytes,
++        MemorySwap: Settings.clsi.docker.memoryLimitBytes, // the same: no swap
++        NetworkMode: 'none',
++        Binds: Object.entries(volumes).map(
++          ([hostVol, dockerVol]) => `${hostVol}:${dockerVol}`
++        ),
++        LogConfig: { Type: 'none', Config: {} },
++        Ulimits: [
++          {
++            Name: 'cpu',
++            Soft: timeoutInSeconds + 5,
++            Hard: timeoutInSeconds + 10,
++          },
++        ],
++        CapDrop: ['ALL'],
++        SecurityOpt: ['no-new-privileges'],
++      },
++    }
++
++    if (Settings.clsi.docker.seccomp_profile != null) {
++      options.HostConfig.SecurityOpt.push(
++        `seccomp=${Settings.clsi.docker.seccomp_profile}`
++      )
++    }
++
++    if (Settings.clsi.docker.apparmor_profile != null) {
++      options.HostConfig.SecurityOpt.push(
++        `apparmor=${Settings.clsi.docker.apparmor_profile}`
++      )
++    }
++
++    if (Settings.clsi.docker.runtime) {
++      options.HostConfig.Runtime = Settings.clsi.docker.runtime
++    }
++
++    if (Settings.clsi.docker.Readonly) {
++      options.HostConfig.ReadonlyRootfs = true
++      options.HostConfig.Tmpfs = { '/tmp': 'rw,noexec,nosuid,size=65536k' }
++      options.Volumes['/home/tex'] = {}
++    }
++
++    options = Modules.applySync('containerOptions', options, { env })
++
++    // Allow per-compile group overriding of individual settings
++    if (
++      Settings.clsi.docker.compileGroupConfig &&
++      Settings.clsi.docker.compileGroupConfig[compileGroup]
++    ) {
++      const override = Settings.clsi.docker.compileGroupConfig[compileGroup]
++      for (const key in override) {
++        _.set(options, key, override[key])
++      }
++    }
++
++    return options
++  },
++
++  _fingerprintContainer(containerOptions) {
++    // Yay, Hashing!
++    const json = JSON.stringify(containerOptions)
++    return crypto.createHash('md5').update(json).digest('hex')
++  },
++
++  startContainer(options, volumes, attachStreamHandler, callback) {
++    LockManager.runWithLock(
++      options.name,
++      releaseLock =>
++        DockerRunner._startContainer(
++          options,
++          volumes,
++          attachStreamHandler,
++          releaseLock
++        ),
++      callback
++    )
++  },
++
++  // Check that volumes exist and are directories
++  _startContainer(options, volumes, attachStreamHandler, callback) {
++    callback = _.once(callback)
++    const { name } = options
++
++    logger.debug({ containerName: name }, 'starting container')
++    const container = dockerode.getContainer(name)
++
++    function createAndStartContainer() {
++      dockerode.createContainer(options, (error, container) => {
++        if (error != null) {
++          return callback(error)
++        }
++        startExistingContainer()
++      })
++    }
++
++    function startExistingContainer() {
++      DockerRunner.attachToContainer(
++        options.name,
++        attachStreamHandler,
++        error => {
++          if (error != null) {
++            return callback(error)
++          }
++          container.start(error => {
++            if (error != null && error.statusCode !== 304) {
++              callback(error)
++            } else {
++              // already running
++              callback()
++            }
++          })
++        }
++      )
++    }
++
++    container.inspect((error, stats) => {
++      if (error != null && error.statusCode === 404) {
++        createAndStartContainer()
++      } else if (error != null) {
++        logger.err(
++          { containerName: name, error },
++          'unable to inspect container to start'
++        )
++        callback(error)
++      } else {
++        startExistingContainer()
++      }
++    })
++  },
++
++  attachToContainer(containerId, attachStreamHandler, attachStartCallback) {
++    const container = dockerode.getContainer(containerId)
++    container.attach({ stdout: 1, stderr: 1, stream: 1 }, (error, stream) => {
++      if (error != null) {
++        logger.error(
++          { err: error, containerId },
++          'error attaching to container'
++        )
++        return attachStartCallback(error)
++      } else {
++        attachStartCallback()
++      }
++
++      logger.debug({ containerId }, 'attached to container')
++
++      const MAX_OUTPUT = 1024 * 1024 * 2 // limit output to 2MB
++      function createStringOutputStream(name) {
++        return {
++          data: '',
++          overflowed: false,
++          write(data) {
++            if (this.overflowed) {
++              return
++            }
++            if (this.data.length < MAX_OUTPUT) {
++              this.data += data
++            } else {
++              logger.info(
++                {
++                  containerId,
++                  length: this.data.length,
++                  maxLen: MAX_OUTPUT,
++                },
++                `${name} exceeds max size`
++              )
++              this.data += `(...truncated at ${MAX_OUTPUT} chars...)`
++              this.overflowed = true
++            }
++          },
++          // kill container if too much output
++          // docker.containers.kill(containerId, () ->)
++        }
++      }
++
++      const stdout = createStringOutputStream('stdout')
++      const stderr = createStringOutputStream('stderr')
++
++      container.modem.demuxStream(stream, stdout, stderr)
++
++      stream.on('error', err =>
++        logger.error(
++          { err, containerId },
++          'error reading from container stream'
++        )
++      )
++
++      stream.on('end', () =>
++        attachStreamHandler(null, { stdout: stdout.data, stderr: stderr.data })
++      )
++    })
++  },
++
++  waitForContainer(containerId, timeout, options, _callback) {
++    const callback = _.once(_callback)
++
++    const container = dockerode.getContainer(containerId)
++
++    let timedOut = false
++    const timeoutId = setTimeout(() => {
++      timedOut = true
++      logger.debug({ containerId }, 'timeout reached, killing container')
++      container.kill(err => {
++        logger.warn({ err, containerId }, 'failed to kill container')
++      })
++    }, timeout)
++
++    logger.debug({ containerId }, 'waiting for docker container')
++    container.wait((error, res) => {
++      if (error?.statusCode === 404 && options.HostConfig.AutoRemove) {
++        logger.debug(
++          { containerId },
++          'auto-destroy container destroyed before starting to wait'
++        )
++        clearTimeout(timeoutId)
++        return callback(null, 0)
++      }
++      if (error != null) {
++        clearTimeout(timeoutId)
++        logger.warn({ err: error, containerId }, 'error waiting for container')
++        return callback(error)
++      }
++      if (timedOut) {
++        logger.debug({ containerId }, 'docker container timed out')
++        error = new Error('container timed out')
++        error.timedout = true
++        callback(error)
++      } else {
++        clearTimeout(timeoutId)
++        logger.debug(
++          { containerId, exitCode: res.StatusCode },
++          'docker container returned'
++        )
++        callback(null, res.StatusCode)
++      }
++    })
++  },
++
++  destroyContainer(containerName, containerId, shouldForce, callback) {
++    // We want the containerName for the lock and, ideally, the
++    // containerId to delete.  There is a bug in the docker.io module
++    // where if you delete by name and there is an error, it throws an
++    // async exception, but if you delete by id it just does a normal
++    // error callback. We fall back to deleting by name if no id is
++    // supplied.
++    LockManager.runWithLock(
++      containerName,
++      releaseLock =>
++        DockerRunner._destroyContainer(
++          containerId || containerName,
++          shouldForce,
++          releaseLock
++        ),
++      callback
++    )
++  },
++
++  _destroyContainer(containerId, shouldForce, callback) {
++    logger.debug({ containerId }, 'destroying docker container')
++    const container = dockerode.getContainer(containerId)
++    container.remove({ force: shouldForce === true, v: true }, error => {
++      if (error != null && error.statusCode === 404) {
++        logger.warn(
++          { err: error, containerId },
++          'container not found, continuing'
++        )
++        error = null
++      }
++      if (error != null) {
++        logger.error({ err: error, containerId }, 'error destroying container')
++      } else {
++        logger.debug({ containerId }, 'destroyed container')
++      }
++      callback(error)
++    })
++  },
++
++  // handle expiry of docker containers
++
++  MAX_CONTAINER_AGE: Settings.clsi.docker.maxContainerAge || ONE_HOUR_IN_MS,
++
++  examineOldContainer(container, callback) {
++    const name = container.Name || (container.Names && container.Names[0])
++    const created = container.Created * 1000 // creation time is returned in seconds
++    const now = Date.now()
++    const age = now - created
++    const maxAge = DockerRunner.MAX_CONTAINER_AGE
++    const ttl = maxAge - age
++    logger.debug(
++      { containerName: name, created, now, age, maxAge, ttl },
++      'checking whether to destroy container'
++    )
++    return { name, id: container.Id, ttl }
++  },
++
++  destroyOldContainers(callback) {
++    dockerode.listContainers({ all: true }, (error, containers) => {
++      if (error != null) {
++        return callback(error)
++      }
++      const jobs = []
++      for (const container of containers) {
++        const { name, id, ttl } = DockerRunner.examineOldContainer(container)
++        if (name.slice(0, 9) === '/project-' && ttl <= 0) {
++          // containers are reused across compiles, keep those of compiles
++          // (<projectId> or <projectId>-<userId>) used within MAX_CONTAINER_AGE
++          const compileName = name.match(
++            /^\/project-([a-f0-9]{24}(?:-[a-f0-9]{24})?)-/
++          )?.[1]
++          if (
++            compileName &&
++            getLastUse(compileName) >
++              Date.now() - DockerRunner.MAX_CONTAINER_AGE
++          ) {
++            continue
++          }
++          // strip the / prefix
++          // the LockManager uses the plain container name
++          const plainName = name.slice(1)
++          jobs.push(cb =>
++            DockerRunner.destroyContainer(plainName, id, false, () => cb())
++          )
++        }
++      }
++      // Ignore errors because some containers get stuck but
++      // will be destroyed next time
++      async.series(jobs, callback)
++    })
++  },
++
++  startContainerMonitor() {
++    logger.debug(
++      { maxAge: DockerRunner.MAX_CONTAINER_AGE },
++      'starting container expiry'
++    )
++
++    // guarantee only one monitor is running
++    DockerRunner.stopContainerMonitor()
++
++    // randomise the start time
++    const randomDelay = Math.floor(Math.random() * 5 * 60 * 1000)
++    containerMonitorTimeout = setTimeout(() => {
++      containerMonitorInterval = setInterval(
++        () =>
++          DockerRunner.destroyOldContainers(err => {
++            if (err) {
++              logger.error({ err }, 'failed to destroy old containers')
++            }
++          }),
++        ONE_HOUR_IN_MS
++      )
++    }, randomDelay)
++  },
++
++  stopContainerMonitor() {
++    if (containerMonitorTimeout) {
++      clearTimeout(containerMonitorTimeout)
++      containerMonitorTimeout = undefined
++    }
++    if (containerMonitorInterval) {
++      clearInterval(containerMonitorInterval)
++      containerMonitorInterval = undefined
++    }
++  },
++
++  canRunSyncTeXInOutputDir() {
++    return Boolean(Settings.path.sandboxedCompilesHostDirOutput)
++  },
++
++  /**
++   * @return {number} the share of a CPU that a compile may use: that of the
++   *   CPU quota of its compile group, all of one at most
++   */
++  computeLoadFactor({ compileGroup }) {
++    const config = Settings.clsi.docker.compileGroupConfig?.[compileGroup]
++    const quota = config?.['HostConfig.CpuQuota']
++    if (!(quota > 0)) return 1
++    // docker's default period is 100ms
++    const period = config['HostConfig.CpuPeriod'] || 100_000
++    return Math.min(quota / period, 1)
++  },
++}
++
++DockerRunner.startContainerMonitor()
++
++DockerRunner.promises = {
++  run: promisify(DockerRunner.run),
++  kill: promisify(DockerRunner.kill),
++}
++
++export default DockerRunner
+diff --git a/services/clsi/seccomp/clsi-profile.json b/services/clsi/seccomp/clsi-profile.json
+new file mode 100644
+index 0000000..ae91d86
+--- /dev/null
++++ b/services/clsi/seccomp/clsi-profile.json
+@@ -0,0 +1,1041 @@
++{
++  "defaultAction": "SCMP_ACT_ERRNO",
++  "architectures": [
++    "SCMP_ARCH_X86_64",
++    "SCMP_ARCH_X86",
++    "SCMP_ARCH_X32",
++    "SCMP_ARCH_AARCH64",
++    "SCMP_ARCH_ARM"
++  ],
++  "syscalls": [
++    {
++      "name": "getrandom",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "access",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "arch_prctl",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "brk",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "chdir",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "chmod",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "clock_getres",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "clock_gettime",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "clock_nanosleep",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "clone",
++      "action": "SCMP_ACT_ALLOW",
++      "args": [
++        {
++          "index": 0,
++          "value": 2080505856,
++          "valueTwo": 0,
++          "op": "SCMP_CMP_MASKED_EQ"
++        }
++      ]
++    },
++    {
++      "name": "clone3",
++      "action": "SCMP_ACT_ERRNO",
++      "errnoRet": 38
++    },
++    {
++      "name": "close",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "copy_file_range",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "creat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "dup",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "dup2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "dup3",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "execve",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "execveat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "exit",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "exit_group",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "faccessat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fadvise64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fadvise64_64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fallocate",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fchdir",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fchmod",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fchmodat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fcntl",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fcntl64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fdatasync",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fork",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fstat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fstat64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fstatat64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fstatfs",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fstatfs64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fsync",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "ftruncate",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "ftruncate64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "futex",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "futimesat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getcpu",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getcwd",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getdents",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getdents64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getegid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getegid32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "geteuid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "geteuid32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getgid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getgid32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getgroups",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getgroups32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getpgid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getpgrp",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getpid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getppid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getpriority",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getresgid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getresgid32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getresuid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getresuid32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getrlimit",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "get_robust_list",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getrusage",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getsid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "gettid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getuid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "getuid32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "ioctl",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "kill",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "_llseek",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "lseek",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "lstat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "lstat64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "madvise",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "mkdir",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "mkdirat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "mmap",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "mmap2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "mprotect",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "mremap",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "munmap",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "newfstatat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "open",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "openat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "openat2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pause",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pipe",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pipe2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "prctl",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pread64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "preadv",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "prlimit64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pwrite64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pwritev",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "read",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "readlink",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "readlinkat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "readv",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rename",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "renameat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "renameat2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "restart_syscall",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rmdir",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_sigaction",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_sigpending",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_sigprocmask",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_sigqueueinfo",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_sigreturn",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_sigsuspend",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_sigtimedwait",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "rt_tgsigqueueinfo",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sched_getaffinity",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sched_getparam",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sched_get_priority_max",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sched_get_priority_min",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sched_getscheduler",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sched_rr_get_interval",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sched_yield",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sendfile",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sendfile64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "setgroups",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "setgroups32",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "set_robust_list",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "set_tid_address",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sigaltstack",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "stat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "statx",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "stat64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "statfs",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "statfs64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sync",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sync_file_range",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "syncfs",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "sysinfo",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "tgkill",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "timer_create",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "timer_delete",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "timer_getoverrun",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "timer_gettime",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "timer_settime",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "times",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "tkill",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "truncate",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "truncate64",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "umask",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "uname",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "unlink",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "unlinkat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "utime",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "utimensat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "utimes",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "vfork",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "vhangup",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "wait4",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "waitid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "write",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "writev",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pread",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "setgid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "setuid",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "capget",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "capset",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fchown",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "gettimeofday",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "epoll_pwait",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "poll",
++      "action": "SCMP_ACT_ALLOW"
++    },
++    {
++      "name": "select",
++      "action": "SCMP_ACT_ALLOW"
++    },
++    {
++      "name": "ppoll",
++      "action": "SCMP_ACT_ALLOW"
++    },
++    {
++      "name": "timerfd_create",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "timerfd_settime",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "epoll_create1",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "epoll_ctl",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "eventfd2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "timerfd_gettime",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "epoll_create",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "epoll_wait",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "epoll_pwait2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "eventfd",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "membarrier",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "cachestat",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "faccessat2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "fchmodat2",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "futex_requeue",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "futex_wait",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "futex_waitv",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "futex_wake",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "landlock_add_rule",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "landlock_create_ruleset",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "landlock_restrict_self",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "listmount",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "lsm_get_self_attr",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "lsm_list_modules",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "lsm_set_self_attr",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "map_shadow_stack",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "memfd_secret",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "mount_setattr",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "pidfd_getfd",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "process_madvise",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "process_mrelease",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "quotactl_fd",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "set_mempolicy_home_node",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    },
++    {
++      "name": "statmount",
++      "action": "SCMP_ACT_ALLOW",
++      "args": []
++    }
++  ]
++}
+diff --git a/services/web/config/settings.defaults.js b/services/web/config/settings.defaults.js
+index 3911487..076739f 100644
+--- a/services/web/config/settings.defaults.js
++++ b/services/web/config/settings.defaults.js
+@@ -1108,6 +1108,7 @@ module.exports = {
+     'launchpad',
+     'server-ce-scripts',
+     'user-activate',
++    'sandboxed-compiles',
+   ],
+   viewIncludes: {},
+ 
+diff --git a/services/web/modules/sandboxed-compiles/index.mjs b/services/web/modules/sandboxed-compiles/index.mjs
+new file mode 100644
+index 0000000..c28e54a
+--- /dev/null
++++ b/services/web/modules/sandboxed-compiles/index.mjs
+@@ -0,0 +1,48 @@
++import Settings from '@overleaf/settings'
++import logger from '@overleaf/logger'
++/** @import { WebModule } from "../../types/web-module" */
++
++logger.debug({}, 'Enable Sandboxed Compiles')
++
++const parseTextExtensions = function (extensions) {
++  if (extensions) {
++    return extensions.split(',').map(ext => ext.trim())
++  } else {
++    return []
++  }
++}
++
++if (process.env.SANDBOXED_COMPILES === 'true') {
++  // Set default image root if not provided
++  let imageRootPath = process.env.IMAGE_ROOT || "ghcr.io/ayaka-notes";
++  // Export imageRoot to Settings
++  Settings.imageRoot = imageRootPath
++
++  // allowedImageNames should be:
++  // [
++  //  { imageName: "texlive-2023:latest", imageDesc: "TeX Live 2023" },
++  //  { imageName: "texlive-2022:latest", imageDesc: "TeX Live 2022" },
++  // ]
++  Settings.allowedImageNames = parseTextExtensions(process.env.ALL_TEX_LIVE_DOCKER_IMAGES)
++    .map((texImage, index) => ({
++      imageName: texImage.split("/")[texImage.split("/").length - 1],
++      imageDesc: parseTextExtensions(process.env.ALL_TEX_LIVE_DOCKER_IMAGE_NAMES)[index]
++        || texImage.split(':')[1],
++    }))
++  
++  // In the end, imageName will be put together with imageRoot to form the full image path
++  // The full name will be like: ghcr.io/ayaka-notes/texlive-2023:latest
++
++  // Set default image name if not provided
++  if(!process.env.TEX_LIVE_DOCKER_IMAGE) {
++    process.env.TEX_LIVE_DOCKER_IMAGE = imageRootPath + "/" + Settings.allowedImageNames[0].imageName
++  }
++
++  // Export currentImageName to Settings
++  // This is the new created projects' image name
++  Settings.currentImageName = process.env.TEX_LIVE_DOCKER_IMAGE
++}
++
++/** @type {WebModule} */
++const sandboxedCompilesModule = {}
++export default sandboxedCompilesModule
+\ No newline at end of file
