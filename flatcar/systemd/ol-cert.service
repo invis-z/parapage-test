@@ -1,0 +1,14 @@
+[Unit]
+Description=Get or renew the HTTPS certificate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/overleaf/bin/ol-cert.sh
+# Slow enough to stay within the CA's limits for failed attempts
+Restart=on-failure
+RestartSec=30min
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,156 @@
+# Rendered by flatcar/render.sh, which fills in the @PLACEHOLDERS@.
+variant: flatcar
+version: 1.1.0
+passwd:
+  users:
+    - name: core
+      ssh_authorized_keys:
+        - "@SSH_PUBLIC_KEY@"
+    # Manages the gallery's templates over SFTP; see sshd-templates.conf
+    - name: templates
+      # Fixed, so that restored files still belong to it on a new machine
+      uid: 1010
+      password_hash: "@TEMPLATES_PASSWORD_HASH@"
+      home_dir: /
+      no_create_home: true
+      shell: /sbin/nologin
+storage:
+  directories:
+    - path: /var/lib/ol/live
+      mode: 0755
+    - path: /var/lib/ol/live/mongo
+      mode: 0755
+    - path: /var/lib/ol/live/valkey
+      mode: 0755
+    - path: /var/lib/ol/live/data
+      mode: 0755
+    - path: /var/lib/ol/live/caddy
+      mode: 0755
+    # sshd insists that this one belongs to root
+    - path: /var/lib/ol/live/sftp
+      mode: 0755
+    - path: /var/lib/ol/live/sftp/templates
+      mode: 0755
+      user:
+        name: templates
+      group:
+        name: templates
+    - path: /var/lib/ol/live/certs
+      mode: 0700
+    - path: /etc/overleaf
+      mode: 0700
+    - path: /etc/overleaf/mongo
+      mode: 0755
+    # SSH key + known_hosts for sftp: Restic repositories (optional)
+    - path: /etc/overleaf/restic-ssh
+      mode: 0700
+  trees:
+    - local: gallery
+      path: /etc/overleaf/gallery
+  files:
+    # Podman is an optional Flatcar system extension
+    - path: /etc/flatcar/enabled-sysext.conf
+      mode: 0644
+      contents:
+        inline: |
+          podman
+    # The extension only seeds /etc/containers when that directory is empty,
+    # which the Quadlets below prevent. Podman cannot pull without a policy.
+    - path: /etc/containers/policy.json
+      mode: 0644
+      contents:
+        inline: |
+          {"default": [{"type": "insecureAcceptAnything"}]}
+    - path: /etc/overleaf/overleaf.env
+      mode: 0600
+      contents:
+        inline: |
+          OVERLEAF_SITE_URL=https://@DOMAIN@
+          OVERLEAF_APP_NAME=Overleaf Community Edition
+          OVERLEAF_ADMIN_EMAIL=@ACME_EMAIL@
+          OVERLEAF_HEADER_EXTRAS=[{"text":"Templates","url":"/templates/"}]
+    - path: /etc/overleaf/backup.env
+      mode: 0600
+      contents:
+        local: flatcar/backup.env
+    - path: /etc/overleaf/acme.env
+      mode: 0600
+      contents:
+        local: flatcar/acme.env
+    - path: /etc/overleaf/mongo/health.js
+      mode: 0644
+      contents:
+        local: flatcar/mongo/health.js
+    - path: /etc/overleaf/clsi-seccomp.json
+      mode: 0644
+      contents:
+        local: flatcar/clsi-seccomp.json
+    - path: /etc/ssh/sshd_config.d/10-templates.conf
+      mode: 0600
+      contents:
+        local: flatcar/sshd-templates.conf
+    - path: /etc/caddy/Caddyfile
+      mode: 0644
+      contents:
+        local: flatcar/Caddyfile
+    - path: /opt/overleaf/bin/ol-secrets.sh
+      mode: 0755
+      contents:
+        local: flatcar/bin/ol-secrets.sh
+    - path: /opt/overleaf/bin/ol-cert.sh
+      mode: 0755
+      contents:
+        local: flatcar/bin/ol-cert.sh
+    - path: /opt/overleaf/bin/ol-restic.sh
+      mode: 0755
+      contents:
+        local: flatcar/bin/ol-restic.sh
+    - path: /opt/overleaf/bin/ol-backup.sh
+      mode: 0755
+      contents:
+        local: flatcar/bin/ol-backup.sh
+    - path: /opt/overleaf/bin/ol-restore.sh
+      mode: 0755
+      contents:
+        local: flatcar/bin/ol-restore.sh
+    - path: /etc/containers/systemd/ol.network
+      mode: 0644
+      contents:
+        local: flatcar/quadlets/ol.network
+    - path: /etc/containers/systemd/ol-texlive.image
+      mode: 0644
+      contents:
+        local: flatcar/quadlets/ol-texlive.image
+    - path: /etc/containers/systemd/ol-mongo.container
+      mode: 0644
+      contents:
+        local: flatcar/quadlets/ol-mongo.container
+    - path: /etc/containers/systemd/ol-valkey.container
+      mode: 0644
+      contents:
+        local: flatcar/quadlets/ol-valkey.container
+    - path: /etc/containers/systemd/ol-app.container
+      mode: 0644
+      contents:
+        local: flatcar/quadlets/ol-app.container
+    - path: /etc/containers/systemd/ol-caddy.container
+      mode: 0644
+      contents:
+        local: flatcar/quadlets/ol-caddy.container
+systemd:
+  units:
+    - name: ol-secrets.service
+      contents_local: flatcar/systemd/ol-secrets.service
+    - name: ol-cert.service
+      enabled: true
+      contents_local: flatcar/systemd/ol-cert.service
+    - name: ol-cert.timer
+      enabled: true
+      contents_local: flatcar/systemd/ol-cert.timer
+    - name: overleaf-backup.service
+      contents_local: flatcar/systemd/overleaf-backup.service
+    - name: overleaf-backup.timer
+      enabled: true
+      contents_local: flatcar/systemd/overleaf-backup.timer
+    - name: overleaf-update.service
+      contents_local: flatcar/systemd/overleaf-update.service

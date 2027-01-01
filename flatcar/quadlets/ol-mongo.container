@@ -1,0 +1,29 @@
+[Unit]
+Description=Overleaf MongoDB
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=ghcr.io/@OWNER@/parapage-mongo:latest
+ContainerName=ol-mongo
+AutoUpdate=registry
+Network=ol.network
+Exec=mongod --replSet overleaf --bind_ip_all
+Volume=/var/lib/ol/live/mongo:/data/db:Z
+Volume=/etc/overleaf/mongo:/etc/overleaf-mongo:ro,Z
+# Initiates the replica set and bumps FCV; see UPGRADES.md
+HealthCmd=mongosh --quiet /etc/overleaf-mongo/health.js
+HealthInterval=10s
+HealthTimeout=30s
+HealthRetries=5
+Notify=healthy
+StopTimeout=60
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=600
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

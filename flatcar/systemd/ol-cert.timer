@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily check of the HTTPS certificate
+
+[Timer]
+OnCalendar=*-*-* 05:00:00 UTC
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

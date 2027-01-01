@@ -1,0 +1,10 @@
+[Unit]
+Description=Cold backup of Overleaf state to Restic
+After=network-online.target
+Wants=network-online.target
+# Only update after a verified backup
+OnSuccess=overleaf-update.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/overleaf/bin/ol-backup.sh

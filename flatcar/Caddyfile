@@ -1,0 +1,56 @@
+@DOMAIN@ {
+	# From ol-cert.service
+	tls /certs/fullchain.pem /certs/privkey.pem
+
+	# Template gallery: gallery/ is the page, /srv/templates your templates
+	redir /templates /templates/ 308
+	handle /templates/* {
+		route {
+			header {
+				X-Content-Type-Options nosniff
+				Referrer-Policy no-referrer
+				X-Frame-Options DENY
+				Cache-Control "private, no-store"
+			}
+			forward_auth ol-app:80 {
+				uri /user/features
+				header_up Accept application/json
+				@signedOut status 401
+				handle_response @signedOut {
+					@galleryPage path /templates/ /templates/index.html
+					redir @galleryPage /login 302
+					respond 401
+				}
+			}
+			@hidden path_regexp hidden (?i)(^|/)([.]|__MACOSX(/|$))
+			respond @hidden 404
+			handle_path /templates/raw/* {
+				route {
+					root * /srv/templates
+					request_header Accept application/json
+					header {
+						Content-Security-Policy "default-src 'none'; sandbox"
+						>Content-Type application/octet-stream
+						Content-Disposition attachment
+					}
+					file_server browse {
+						index .gallery-no-index
+						hide .* __MACOSX
+					}
+				}
+			}
+			handle_path /templates/* {
+				route {
+					header Content-Security-Policy "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'; img-src blob:; style-src 'self'; font-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+					header /fflate-0.8.4.js Cache-Control "private, max-age=31536000, immutable"
+					encode gzip
+					root * /srv/gallery
+					file_server
+				}
+			}
+		}
+	}
+	handle {
+		reverse_proxy ol-app:80
+	}
+}

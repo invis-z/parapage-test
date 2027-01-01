@@ -1,0 +1,69 @@
+[Unit]
+Description=Overleaf CE App
+After=ol-mongo.service ol-valkey.service ol-secrets.service podman.socket
+Requires=ol-mongo.service ol-valkey.service ol-secrets.service podman.socket
+
+[Container]
+Image=ghcr.io/@OWNER@/parapage:latest
+ContainerName=ol-app
+AutoUpdate=registry
+Network=ol.network
+# OVERLEAF_SITE_URL and any optional settings (SMTP, app name, ...)
+EnvironmentFile=/etc/overleaf/overleaf.env
+Environment=OVERLEAF_MONGO_URL=mongodb://ol-mongo:27017/sharelatex?replicaSet=overleaf
+Environment=OVERLEAF_REDIS_HOST=ol-valkey
+Environment=REDIS_HOST=ol-valkey
+Environment=OVERLEAF_SECURE_COOKIE=true
+Environment=OVERLEAF_TRUSTED_PROXY_IPS=loopback,10.89.77.0/24
+
+# Sandboxed compiles: CLSI starts one sibling container per compile through
+# the podman socket, so the directories below are *host* paths.
+Environment=SANDBOXED_COMPILES=true
+Environment=SANDBOXED_COMPILES_HOST_DIR_COMPILES=/var/lib/ol/live/data/data/compiles
+Environment=SANDBOXED_COMPILES_HOST_DIR_OUTPUT=/var/lib/ol/live/data/data/output
+# Same names as in Overleaf's Toolkit. For more versions, separate images and
+# names with commas, ALLOWED_IMAGES with spaces, and quote the line.
+Environment=TEX_LIVE_DOCKER_IMAGE=ghcr.io/ayaka-notes/texlive-full:2026.1@sha256:56e32775fe3f6cff67ece3942f4146bf84139bb28eaf44817fc703217dd4ec7c
+Environment=ALL_TEX_LIVE_DOCKER_IMAGES=ghcr.io/ayaka-notes/texlive-full:2026.1@sha256:56e32775fe3f6cff67ece3942f4146bf84139bb28eaf44817fc703217dd4ec7c
+Environment="ALL_TEX_LIVE_DOCKER_IMAGE_NAMES=TeX Live 2026"
+Environment=ALLOWED_IMAGES=ghcr.io/ayaka-notes/texlive-full:2026.1@sha256:56e32775fe3f6cff67ece3942f4146bf84139bb28eaf44817fc703217dd4ec7c
+# Registry path that all images above share
+Environment=IMAGE_ROOT=ghcr.io/ayaka-notes
+# 1 GiB per compile; Overleaf 6.4 defaults to 10 GiB
+Environment=COMPILE_MEMORY_LIMIT_BYTES=1073741824
+# Owner (uid 33) of the compile directories
+Environment=TEXLIVE_IMAGE_USER=www-data
+# Podman takes a host path here; CLSI's default (inline JSON) only works on Docker
+Environment=SECCOMP_PROFILE=/etc/overleaf/clsi-seccomp.json
+Volume=/run/podman/podman.sock:/var/run/docker.sock
+SecurityLabelDisable=true
+
+Volume=/var/lib/ol/live/data:/var/lib/overleaf:z
+# Persistent secrets. Without these the image generates new session keys on
+# every start, logging everybody out after each nightly backup. Writable since
+# the init process writes the same values back.
+Volume=/var/lib/ol/live/secrets/OVERLEAF_INVITE_TOKEN_SECRET:/etc/container_environment/OVERLEAF_INVITE_TOKEN_SECRET
+Volume=/var/lib/ol/live/secrets/CRYPTO_RANDOM:/etc/container_environment/CRYPTO_RANDOM
+Volume=/var/lib/ol/live/secrets/OT_JWT_AUTH_KEY:/etc/container_environment/OT_JWT_AUTH_KEY
+Volume=/var/lib/ol/live/secrets/WEB_API_PASSWORD:/etc/container_environment/WEB_API_PASSWORD
+Volume=/var/lib/ol/live/secrets/STAGING_PASSWORD:/etc/container_environment/STAGING_PASSWORD
+Volume=/var/lib/ol/live/secrets/V1_HISTORY_PASSWORD:/etc/container_environment/V1_HISTORY_PASSWORD
+
+# "Started" means the login page works, so a bad image fails the restart and
+# podman auto-update rolls it back.
+HealthCmd=curl -fsS -o /dev/null http://127.0.0.1/login
+HealthInterval=10s
+HealthTimeout=10s
+HealthRetries=6
+Notify=healthy
+StopTimeout=60
+
+[Service]
+Restart=always
+RestartSec=10
+# Covers image pulls and database migrations
+TimeoutStartSec=900
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

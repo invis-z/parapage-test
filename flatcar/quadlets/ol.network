@@ -1,0 +1,7 @@
+[Unit]
+Description=Overleaf container network
+
+[Network]
+NetworkName=ol
+# Fixed so ol-app can trust X-Forwarded-* headers from Caddy
+Subnet=10.89.77.0/24

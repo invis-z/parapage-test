@@ -1,0 +1,17 @@
+[Unit]
+Description=TeX Live image for sandboxed compiles
+After=network-online.target
+Wants=network-online.target
+
+[Image]
+# Keep in sync with the TeX Live settings in ol-app.container
+Image=ghcr.io/ayaka-notes/texlive-full:2026.1@sha256:56e32775fe3f6cff67ece3942f4146bf84139bb28eaf44817fc703217dd4ec7c
+
+[Service]
+# Several GB on first boot
+TimeoutStartSec=2h
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target

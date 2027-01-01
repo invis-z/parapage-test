@@ -1,0 +1,6 @@
+[Unit]
+Description=Podman auto-update with rollback after verified backup
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/podman auto-update --rollback=true

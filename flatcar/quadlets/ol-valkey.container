@@ -1,0 +1,24 @@
+[Unit]
+Description=Overleaf Valkey (Redis-compatible)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=ghcr.io/@OWNER@/parapage-valkey:latest
+ContainerName=ol-valkey
+AutoUpdate=registry
+Network=ol.network
+# Save every second: after a power cut, edits that are not in MongoDB yet are
+# still here
+Exec=valkey-server --appendonly yes
+Volume=/var/lib/ol/live/valkey:/data:Z
+StopTimeout=60
+
+[Service]
+Restart=always
+RestartSec=10
+TimeoutStartSec=600
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
