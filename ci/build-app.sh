@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 # shellcheck disable=SC2086 # BUILD_ARGS is a list
-docker build ${BUILD_ARGS:-} -t "$1" .
+docker build --provenance=false ${BUILD_ARGS:-} -t "$1" .
 
 # Podman needs CLSI's seccomp profile as a file on the host, see ol-app.container
 docker run --rm --entrypoint cat "$1" /overleaf/services/clsi/seccomp/clsi-profile.json |

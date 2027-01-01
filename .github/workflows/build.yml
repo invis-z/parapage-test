@@ -122,6 +122,8 @@ jobs:
       - name: Get or build the app image
         env:
           APP: ${{ steps.v.outputs.app }}
+          # Ties the package to this repository
+          BUILD_ARGS: --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
           if docker pull -q "$APP"; then exit 0; fi
