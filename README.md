@@ -1,0 +1,52 @@
+# parapage
+
+Builds the container images for a self-hosted Overleaf Community Edition: an official Overleaf release plus `patches/`, tested and published to GHCR together with MongoDB and Valkey.
+
+**Added to Overleaf CE:** sandboxed compiles, track changes and comments, and a symbol palette. [patches/README.md](patches/README.md) lists the sources.
+
+| Image | Contents |
+| --- | --- |
+| `parapage` | Overleaf with the patches |
+| `parapage-mongo` | the official MongoDB image, unchanged |
+| `parapage-valkey` | the official Valkey image, unchanged |
+
+Each has an immutable tag per version, and `latest`. All three `latest` tags only move after the tests passed with exactly these images: `/login` answers within two minutes, and every added feature works in a real browser.
+
+## Set up
+
+Push this repository to GitHub, then run the **Build** workflow by hand (Actions tab) with **bootstrap** ticked. That is only needed once. Runs triggered by a push fail until then, because the check against MongoDB downgrades has nothing to compare with.
+
+To be pulled without credentials, the three packages have to be public. From a public repository they are; otherwise change it in their package settings.
+
+## Updates
+
+Dependabot needs no setup. It opens pull requests for new versions: one for Overleaf, one for the databases together, and one for all GitHub Actions together. Each merges itself if every test passes and nothing but versions changed, and the result is published right away. If the default branch is protected, allow GitHub Actions to merge.
+
+- **MongoDB:** Dependabot proposes the releases within the current line (8.0.x). Larger steps follow Overleaf: if [Overleaf's Toolkit](https://github.com/overleaf/toolkit/blob/master/lib/config-seed/overleaf.rc) has another line for the Overleaf release in use, the next build uses it and writes it to `databases/Dockerfile`.
+- **Valkey:** Dependabot proposes every release. Overleaf does not officially support Valkey, which takes the place of Redis here. If a new major version misbehaves, the old one may be unable to read its files; then only a backup helps.
+
+MongoDB never moves by more than one major version at a time, and never backwards; the build refuses that.
+
+## When a new release breaks a patch
+
+The pull request turns red and stays open; `latest` keeps the release it has. Small releases rarely do this, larger ones (6.4 to 6.5) may. To repair it, with the old and the new version:
+
+```bash
+ci/port-start.sh 6.4.2 6.5.0 /tmp/port
+```
+
+This puts both releases in `/tmp/port/old` and `/tmp/port/new`, with one commit per patch, and moves changes whose place is unambiguous. It lists the rest in `/tmp/port/unplaced.txt`, with the details in `.rej` files. Edit the files in `/tmp/port/new`, delete the `.rej` files, and write the new patches:
+
+```bash
+ci/port-export.sh /tmp/port /tmp/patches
+```
+
+It also says whether our edits are still the same as before. Copy the result to `patches/` and push it to the pull request's branch.
+
+A patch can apply and still be broken, as the sandbox patch was on 6.4. The tests show that; look for what changed between `old` and `new` around the code it uses.
+
+## Layout
+
+- `Dockerfile`: the official Overleaf release in use, plus `patches/`
+- `databases/Dockerfile`: the MongoDB and Valkey releases published with it
+- `ci/`, `.github/`: building, testing, publishing, and scripts that help carry patches over to new releases
