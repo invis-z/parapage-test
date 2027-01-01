@@ -12,7 +12,7 @@ Overleaf on Flatcar with Podman Quadlets: a self-hosted Overleaf Community Editi
 
 Push this repository to GitHub, then run the **Build** workflow by hand (Actions tab) with **bootstrap** ticked. That is only needed once. Runs triggered by a push fail until then, because the MongoDB guardrail has nothing to compare against.
 
-New GHCR packages are private. Make `parapage`, `parapage-mongo` and `parapage-valkey` public in their package settings, so that the server can pull them without credentials.
+The server pulls the images without credentials, so `parapage`, `parapage-mongo` and `parapage-valkey` have to be public. From a public repository they are; otherwise change it in their package settings.
 
 ### 2. Automatic updates
 

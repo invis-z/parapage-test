@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # Overleaf: the FROM line in Dockerfile
+  # Overleaf: the FROM line in Dockerfile. The databases have their own.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
