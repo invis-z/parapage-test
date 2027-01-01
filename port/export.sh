@@ -4,16 +4,16 @@
 # Usage: export.sh <work directory> <output directory>
 set -euo pipefail
 work=$(cd "$1" && pwd)
-mkdir "$2"
-out=$(cd "$2" && pwd)
+out=$(realpath -m "$2")
 here=$(cd "$(dirname "$0")" && pwd)
-
 cd "$work/new"
-if find . -name '*.rej' -size +0 -not -path './.git/*' | grep .; then
-  echo "Some hunks are still not placed" >&2
+
+mapfile -d '' changed < <(git diff --name-only -z base)
+if grep -ls '^<<<<<<< ' "${changed[@]}" || [ -e .git/CHERRY_PICK_HEAD ]; then
+  echo "Some conflicts are still not solved" >&2
   exit 1
 fi
-find . -name '*.rej' -not -path './.git/*' -delete
+mkdir "$out"
 
 # Give later changes to the last patch that touches the same file
 git add -A -f

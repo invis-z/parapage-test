@@ -35,7 +35,13 @@ The pull request turns red and stays open; `latest` keeps the release it has. Sm
 port/start.sh 6.4.2 6.5.0 /tmp/port
 ```
 
-This puts both releases in `/tmp/port/old` and `/tmp/port/new`, with one commit per patch, and moves changes whose place is unambiguous. It lists the rest in `/tmp/port/unplaced.txt`, with the details in `.rej` files. Edit the files in `/tmp/port/new`, delete the `.rej` files, and write the new patches:
+This puts the new release in `/tmp/port/new`, a git repository, and adds the patches as one commit each. Where one does not fit, git stops with a normal conflict. Solve it there, then let git go on:
+
+```bash
+git add -A -f && git cherry-pick --continue
+```
+
+Once all patches are in, make any other changes the new release needs, and write the patches:
 
 ```bash
 port/export.sh /tmp/port /tmp/patches
@@ -43,7 +49,7 @@ port/export.sh /tmp/port /tmp/patches
 
 It also says whether our edits are still the same as before. Copy the result to `patches/` and push it to the pull request's branch.
 
-A patch can apply and still be broken, as the sandbox patch was on 6.4. The tests show that; look for what changed between `old` and `new` around the code it uses.
+A patch can apply and still be broken, as the sandbox patch was on 6.4. The tests show that; look for what changed between `/tmp/port/old` and `/tmp/port/new` around the code it uses.
 
 ## Layout
 

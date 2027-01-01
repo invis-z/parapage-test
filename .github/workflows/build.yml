@@ -34,7 +34,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: shellcheck ci/*.sh port/*.sh
-      - run: python3 port/test_place_hunks.py
 
   build:
     name: Build, test, publish
