@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Templates</title>
+<link rel="stylesheet" href="/templates/gallery.css">
+<body data-theme="light">
+<header>
+  <a id="brand" href="/project">Overleaf</a>
+</header>
+<div id="page">
+  <nav aria-label="Templates">
+    <a href="/project">All projects</a>
+    <a href="/templates/" aria-current="page">All templates</a>
+  </nav>
+  <main>
+    <h1>All templates</h1>
+    <div id="controls">
+      <input type="search" aria-label="Search templates" placeholder="Search templates…" id="query">
+      <select aria-label="Sort templates" id="order">
+        <option>Most recent</option>
+        <option>Name A–Z</option>
+        <option>Name Z–A</option>
+      </select>
+    </div>
+    <section id="gallery"></section>
+  </main>
+</div>
+
+<dialog id="useDialog" aria-labelledby="useTitle">
+  <div id="paper"></div>
+  <form method="dialog">
+    <h2 id="useTitle">New project</h2>
+    <p id="copy"></p>
+    <details open><summary>Included files</summary><ul id="files"></ul></details>
+    <label for="name">Project name</label>
+    <input id="name" required maxlength="120" pattern=".*\S.*" autofocus>
+    <p id="msg" role="status"></p>
+    <div class="end">
+      <button type="button" class="secondary" id="cancel">Cancel</button>
+      <button class="go">Create project</button>
+    </div>
+  </form>
+</dialog>
+
+<script type="module" src="/templates/gallery.mjs"></script>
+</body>
+</html>
