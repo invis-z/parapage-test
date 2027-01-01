@@ -14,15 +14,14 @@ retry() {
   "$@"
 }
 
-mirror() { # <source> <immutable tag> <version>
+mirror() { # <source> <immutable tag>
   retry docker buildx imagetools create --tag "$2" \
-    --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL:-}/${GITHUB_REPOSITORY:-}" \
-    --annotation "index:org.opencontainers.image.version=$3" "$1"
+    --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL:-}/${GITHUB_REPOSITORY:-}" "$1"
 }
 
 retry docker push -q "$APP"
-mirror "$MONGO_SRC" "$MONGO" "$MONGO_VERSION"
-mirror "$VALKEY_SRC" "$VALKEY" "$VALKEY_VERSION"
+mirror "$MONGO_SRC" "$MONGO"
+mirror "$VALKEY_SRC" "$VALKEY"
 
 retry docker buildx imagetools create --tag "$MONGO_REPO:latest" "$MONGO"
 retry docker buildx imagetools create --tag "$VALKEY_REPO:latest" "$VALKEY"

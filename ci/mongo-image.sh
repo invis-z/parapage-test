@@ -26,6 +26,12 @@ release=$(tr -d '[:space:]' <<< "$release")
 wanted=$(sed -n 's/^MONGO_VERSION=//p' <<< "$settings" | tr -d "\"'[:space:]")
 [[ $wanted =~ ^[0-9]+\.[0-9]+$ ]] || stay "::warning::Unexpected MONGO_VERSION '$wanted' in Overleaf's Toolkit"
 [ "$wanted" != "$line" ] || stay "Overleaf uses MongoDB $wanted"
+# MongoDB can only be upgraded one major version at a time, and not downgraded
+step=$((${wanted%%.*} - ${line%%.*}))
+if [ "$step" -lt 0 ] || [ "$step" -gt 1 ]; then
+  echo "::error::Refusing to go from MongoDB $line to $wanted" >&2
+  exit 1
+fi
 
 digest=$(docker buildx imagetools inspect "docker.io/library/mongo:$wanted" --format '{{.Manifest.Digest}}')
 version=$(docker buildx imagetools inspect "docker.io/library/mongo:$wanted" --format '{{json .Image}}' |

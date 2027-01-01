@@ -14,13 +14,13 @@ Each has an immutable tag per version, and `latest`. All three `latest` tags onl
 
 ## Set up
 
-Push this repository to GitHub, then run the **Build** workflow by hand (Actions tab) with **bootstrap** ticked. That is only needed once. Runs triggered by a push fail until then, because the check against MongoDB downgrades has nothing to compare with.
+Push this repository to GitHub. That starts the first build, which publishes the images.
 
 To be pulled without credentials, the three packages have to be public. From a public repository they are; otherwise change it in their package settings.
 
 ## Updates
 
-Dependabot needs no setup. It opens pull requests for new versions: one for Overleaf, one for the databases together, and one for all GitHub Actions together. Each merges itself if every test passes and nothing but versions changed, and the result is published right away. If the default branch is protected, allow GitHub Actions to merge.
+Dependabot needs no setup. It opens pull requests for new versions: one for Overleaf, one for the databases together, and one for all GitHub Actions together. Each merges itself if every test passes, and the result is published right away. Once someone else has pushed to one of them, for example a repaired patch, it waits for a human. If the default branch is protected, allow GitHub Actions to merge.
 
 - **MongoDB:** Dependabot proposes the releases within the current line (8.0.x). Larger steps follow Overleaf: if [Overleaf's Toolkit](https://github.com/overleaf/toolkit/blob/master/lib/config-seed/overleaf.rc) has another line for the Overleaf release in use, the next build uses it and writes it to `databases/Dockerfile`.
 - **Valkey:** Dependabot proposes every release. Overleaf does not officially support Valkey, which takes the place of Redis here. If a new major version misbehaves, the old one may be unable to read its files; then only a backup helps.

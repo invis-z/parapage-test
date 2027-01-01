@@ -11,10 +11,6 @@ on:
       - .github/workflows/build.yml
   pull_request:
   workflow_dispatch:
-    inputs:
-      bootstrap:
-        description: "First build: nothing has been published to GHCR yet"
-        type: boolean
 
 permissions:
   contents: read
@@ -56,11 +52,6 @@ jobs:
       - name: Look up versions
         run: ci/versions.sh | tee -a "$GITHUB_ENV"
 
-      - name: Check the step to this MongoDB version
-        run: ci/check-mongo-upgrade.sh "$MONGO_REPO:latest" "$MONGO_VERSION"
-        env:
-          BOOTSTRAP: ${{ inputs.bootstrap || github.event_name == 'pull_request' }}
-
       - name: Build Overleaf, unless this version exists
         run: docker pull -q "$APP" || ci/build-app.sh "$APP"
 
@@ -68,7 +59,7 @@ jobs:
         run: npm ci --prefix ci/e2e
 
       - name: Test
-        run: ci/test-stack.sh "$APP" "$MONGO_SRC" "$VALKEY_SRC"
+        run: ci/test-stack.sh
         env:
           CHROME_PATH: /usr/bin/google-chrome
 
@@ -96,13 +87,19 @@ jobs:
       actions: write
       contents: write
       pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.base_ref }} # The rules as they are, not as the update has them
-      - run: ci/merge-update.sh
+      # Fails if anyone else has changed the pull request; then a human decides
+      - uses: dependabot/fetch-metadata@v3
+
+      - name: Merge what was tested
+        run: gh pr merge "$PR" --squash --match-head-commit "$TESTED"
         env:
-          GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
           TESTED: ${{ github.event.pull_request.head.sha }}
-          BRANCH: ${{ github.base_ref }}
+
+      # GitHub starts no run for a merge by its own token, except when asked
+      - name: Publish it
+        run: gh workflow run build.yml --ref "${{ github.base_ref }}"

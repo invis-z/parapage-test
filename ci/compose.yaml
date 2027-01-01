@@ -1,0 +1,73 @@
+# Overleaf with its databases, for the tests. APP, MONGO_SRC and VALKEY_SRC are
+# the images to test.
+name: parapage-test
+
+services:
+  mongo:
+    image: ${MONGO_SRC}
+    command: mongod --replSet overleaf --bind_ip_all
+    healthcheck:
+      # Sets up the replica set that Overleaf needs, then waits for it
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - |
+          if (!db.hello().setName) rs.initiate({ _id: "overleaf", members: [{ _id: 0, host: "mongo:27017" }] })
+          quit(db.hello().isWritablePrimary ? 0 : 1)
+      interval: 2s
+      retries: 30
+
+  valkey:
+    image: ${VALKEY_SRC}
+    healthcheck:
+      test: valkey-cli ping | grep -q PONG
+      interval: 2s
+
+  # The real TeX Live image is several GB. The small TeX Live inside the Overleaf
+  # image exercises the same sandbox code. Only built here; Overleaf starts it.
+  texlive:
+    image: parapage-test/texlive:2026.1
+    build:
+      dockerfile_inline: |
+        FROM ${APP}
+        ENTRYPOINT []
+    command: "true"
+
+  overleaf:
+    image: ${APP}
+    depends_on:
+      mongo: { condition: service_healthy }
+      valkey: { condition: service_healthy }
+      texlive: { condition: service_completed_successfully }
+    ports: ["127.0.0.1:18080:80"]
+    volumes:
+      - data:/var/lib/overleaf
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      OVERLEAF_SITE_URL: http://localhost:18080
+      OVERLEAF_MONGO_URL: mongodb://mongo:27017/sharelatex?replicaSet=overleaf
+      OVERLEAF_REDIS_HOST: valkey
+      REDIS_HOST: valkey
+      OVERLEAF_INVITE_TOKEN_SECRET: c21va2UtdGVzdC1vbmx5LXNtb2tlLXRlc3Qtb25seSE=
+      SANDBOXED_COMPILES: "true"
+      # Where Docker keeps the volume below; compiles start as sibling containers
+      SANDBOXED_COMPILES_HOST_DIR_COMPILES: /var/lib/docker/volumes/parapage-test/_data/data/compiles
+      SANDBOXED_COMPILES_HOST_DIR_OUTPUT: /var/lib/docker/volumes/parapage-test/_data/data/output
+      COMPILE_MEMORY_LIMIT_BYTES: 1073741824
+      TEXLIVE_IMAGE_USER: www-data
+      TEX_LIVE_DOCKER_IMAGE: parapage-test/texlive:2026.1
+      ALL_TEX_LIVE_DOCKER_IMAGES: parapage-test/texlive:2026.1
+      ALL_TEX_LIVE_DOCKER_IMAGE_NAMES: Test
+      ALLOWED_IMAGES: parapage-test/texlive:2026.1
+      IMAGE_ROOT: parapage-test
+    healthcheck:
+      # The login page, and the service that compiles
+      test: curl -fsS -o /dev/null http://127.0.0.1/login && curl -fsS -o /dev/null http://127.0.0.1:3013/status
+      interval: 2s
+      retries: 60
+
+volumes:
+  data:
+    name: parapage-test

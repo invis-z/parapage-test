@@ -3,7 +3,6 @@
 #   APP, MONGO, VALKEY                the images to publish, with immutable tags
 #   APP_REPO, MONGO_REPO, VALKEY_REPO the same without a tag
 #   MONGO_SRC, VALKEY_SRC             the official images they are copied from
-#   MONGO_VERSION, VALKEY_VERSION
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -42,9 +41,7 @@ APP_REPO=$repo
 MONGO=$repo-mongo:$mongo-$(short "$mongo_src")
 MONGO_REPO=$repo-mongo
 MONGO_SRC=$mongo_src
-MONGO_VERSION=$mongo
 VALKEY=$repo-valkey:$valkey-$(short "$valkey_src")
 VALKEY_REPO=$repo-valkey
 VALKEY_SRC=$valkey_src
-VALKEY_VERSION=$valkey
 EOF
