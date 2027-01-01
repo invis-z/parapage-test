@@ -1,0 +1,8 @@
+# Rendered config and secrets
+/flatcar/site.env
+/flatcar/backup.env
+/flatcar/acme.env
+/flatcar/build/
+*.ign
+__pycache__/
+/ci/e2e/node_modules/
