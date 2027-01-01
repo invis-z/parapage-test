@@ -91,8 +91,15 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      # Fails if anyone else has changed the pull request; then a human decides
+      # Both fail if anyone else has changed the pull request; then a human decides.
+      # The first one looks at the latest commit, the second one at all of them.
       - uses: dependabot/fetch-metadata@v3
+      - name: Every commit is Dependabot's
+        run: |
+          gh api "repos/{owner}/{repo}/pulls/$NUMBER/commits?per_page=100" --jq "$RULE" | grep -x true
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          RULE: all(.[]; .author.login == "dependabot[bot]" and .commit.verification.verified)
 
       - name: Merge what was tested
         run: gh pr merge "$PR" --squash --match-head-commit "$TESTED"
