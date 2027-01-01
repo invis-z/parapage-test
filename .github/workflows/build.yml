@@ -1,0 +1,109 @@
+name: Build
+
+on:
+  push:
+    branches-ignore: ["dependabot/**"] # These run as pull requests
+    paths:
+      - Dockerfile
+      - databases/**
+      - patches/**
+      - ci/**
+      - .github/workflows/build.yml
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: "First build: nothing has been published to GHCR yet"
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+
+defaults:
+  run:
+    shell: bash # Also stops when something inside a pipe fails
+
+jobs:
+  check:
+    name: Check scripts
+    if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck ci/*.sh port/*.sh
+      - run: python3 port/test_place_hunks.py
+
+  build:
+    name: Build, test, publish
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # Sets APP, MONGO, VALKEY and so on for all steps below
+      - name: Look up versions
+        run: ci/versions.sh | tee -a "$GITHUB_ENV"
+
+      - name: Check the step to this MongoDB version
+        run: ci/check-mongo-upgrade.sh "$MONGO_REPO:latest" "$MONGO_VERSION"
+        env:
+          BOOTSTRAP: ${{ inputs.bootstrap || github.event_name == 'pull_request' }}
+
+      - name: Build Overleaf, unless this version exists
+        run: docker pull -q "$APP" || ci/build-app.sh "$APP"
+
+      - name: Install the browser tests
+        run: npm ci --prefix ci/e2e
+
+      - name: Test
+        run: ci/test-stack.sh "$APP" "$MONGO_SRC" "$VALKEY_SRC"
+        env:
+          CHROME_PATH: /usr/bin/google-chrome
+
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        run: ci/publish.sh
+
+  record:
+    name: Note the MongoDB version
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: ci/record-mongo.sh
+
+  merge:
+    name: Merge Dependabot's update
+    needs: build
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref }} # The rules as they are, not as the update has them
+      - run: ci/merge-update.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+          TESTED: ${{ github.event.pull_request.head.sha }}
+          BRANCH: ${{ github.base_ref }}

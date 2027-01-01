@@ -1,0 +1,28 @@
+version: 2
+updates:
+  # Overleaf: the FROM line in Dockerfile. The databases have their own.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "daily"
+
+  - package-ecosystem: "docker"
+    directory: "/databases"
+    schedule:
+      interval: "daily"
+    groups:
+      databases:
+        patterns: ["*"]
+    ignore:
+      # MongoDB's larger steps follow Overleaf; see ci/mongo-image.sh
+      - dependency-name: "mongo"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+
+  # New major versions. Smaller ones come with the @v tags.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      actions:
+        patterns: ["*"]
