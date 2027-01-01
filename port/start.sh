@@ -1,6 +1,6 @@
 #!/bin/bash
 # Carry patches/ over to another Overleaf release.
-# Usage: port-start.sh <old version> <new version> <work directory>
+# Usage: start.sh <old version> <new version> <work directory>
 #
 # <work>/old and <work>/new get the two releases with one commit per patch.
 # What could not be placed is listed in <work>/unplaced.txt.

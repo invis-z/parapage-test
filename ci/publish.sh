@@ -1,6 +1,6 @@
 #!/bin/bash
 # Push all immutable tags first, then move the three :latest tags together.
-# Inputs come from the "Resolve versions" step of build.yml.
+# The names come from versions.sh.
 set -euo pipefail
 
 # The first upload creates the package, and GHCR can refuse the next one until

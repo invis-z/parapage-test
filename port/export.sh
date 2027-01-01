@@ -1,7 +1,7 @@
 #!/bin/bash
 # Write the ported patches to a new directory and report whether their edits
 # are the same as before. Exits 0 if they are, 3 if they differ.
-# Usage: port-export.sh <work directory> <output directory>
+# Usage: export.sh <work directory> <output directory>
 set -euo pipefail
 work=$(cd "$1" && pwd)
 mkdir "$2"

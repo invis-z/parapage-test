@@ -10,11 +10,11 @@ Patches 1 to 3 each add a module to `moduleImportSequence` right after the previ
 To change a patch by hand, get the source with the current patches as one commit each (the version twice, as in the `Dockerfile`):
 
 ```bash
-ci/port-start.sh 6.4.2 6.4.2 /tmp/port
+port/start.sh 6.4.2 6.4.2 /tmp/port
 ```
 
 Edit the files in `/tmp/port/new`, then write the patches to a new directory and copy them back:
 
 ```bash
-ci/port-export.sh /tmp/port /tmp/patches
+port/export.sh /tmp/port /tmp/patches
 ```

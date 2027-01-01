@@ -32,13 +32,13 @@ MongoDB never moves by more than one major version at a time, and never backward
 The pull request turns red and stays open; `latest` keeps the release it has. Small releases rarely do this, larger ones (6.4 to 6.5) may. To repair it, with the old and the new version:
 
 ```bash
-ci/port-start.sh 6.4.2 6.5.0 /tmp/port
+port/start.sh 6.4.2 6.5.0 /tmp/port
 ```
 
 This puts both releases in `/tmp/port/old` and `/tmp/port/new`, with one commit per patch, and moves changes whose place is unambiguous. It lists the rest in `/tmp/port/unplaced.txt`, with the details in `.rej` files. Edit the files in `/tmp/port/new`, delete the `.rej` files, and write the new patches:
 
 ```bash
-ci/port-export.sh /tmp/port /tmp/patches
+port/export.sh /tmp/port /tmp/patches
 ```
 
 It also says whether our edits are still the same as before. Copy the result to `patches/` and push it to the pull request's branch.
@@ -49,4 +49,5 @@ A patch can apply and still be broken, as the sandbox patch was on 6.4. The test
 
 - `Dockerfile`: the official Overleaf release in use, plus `patches/`
 - `databases/Dockerfile`: the MongoDB and Valkey releases published with it
-- `ci/`, `.github/`: building, testing, publishing, and scripts that help carry patches over to new releases
+- `.github/workflows/build.yml`: what happens when; `ci/` has the scripts it runs
+- `port/`: helps to carry the patches over to a new Overleaf release; the build does not use it

@@ -1,22 +1,20 @@
 name: Build
 
 on:
-  # On the default branch, whatever it is called; see the lint job
   push:
-    branches-ignore: ["dependabot/**"]
+    branches-ignore: ["dependabot/**"] # These run as pull requests
     paths:
-      - "Dockerfile"
-      - "databases/**"
-      - "patches/**"
-      - "ci/**"
-      - ".github/workflows/build.yml"
+      - Dockerfile
+      - databases/**
+      - patches/**
+      - ci/**
+      - .github/workflows/build.yml
   pull_request:
   workflow_dispatch:
     inputs:
       bootstrap:
         description: "First build: nothing has been published to GHCR yet"
         type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -24,178 +22,88 @@ permissions:
 concurrency:
   group: build-${{ github.ref }}
 
+defaults:
+  run:
+    shell: bash # Also stops when something inside a pipe fails
+
 jobs:
-  lint:
+  check:
+    name: Check scripts
     if: github.event_name == 'pull_request' || github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Lint shell scripts
-        run: shellcheck ci/*.sh
-      - name: Test the patch placement script
-        run: python3 ci/test_place_hunks.py
+      - run: shellcheck ci/*.sh port/*.sh
+      - run: python3 port/test_place_hunks.py
 
   build:
-    needs: lint
+    name: Build, test, publish
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
       contents: read
       packages: write
-    outputs:
-      mongo_image: ${{ steps.v.outputs.mongo_image }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ github.token }}
 
-      - name: Resolve versions
-        id: v
-        env:
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          set -euo pipefail
-          prefix="ghcr.io/${OWNER,,}"
-          overleaf_version=$(sed -n 's/^FROM sharelatex\/sharelatex:\([^@ ]*\).*/\1/p' Dockerfile)
-          valkey_image=$(sed -n 's/^FROM \(valkey\/.*\)/\1/p' databases/Dockerfile)
-          mongo_image=$(ci/mongo-image.sh "$overleaf_version")
-          [ -n "$overleaf_version" ] && [ -n "$valkey_image" ]
+      # Sets APP, MONGO, VALKEY and so on for all steps below
+      - name: Look up versions
+        run: ci/versions.sh | tee -a "$GITHUB_ENV"
 
-          # The amd64 images, so what is tested is exactly what is mirrored
-          amd64() {
-            local digest
-            digest=$(docker buildx imagetools inspect --raw "docker.io/$1" |
-              jq -er '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")][0].digest')
-            echo "docker.io/${1%%:*}@$digest"
-          }
-          mongo_src=$(amd64 "library/$mongo_image")
-          valkey_src=$(amd64 "$valkey_image")
-          docker pull -q "$mongo_src"
-          docker pull -q "$valkey_src"
-          version() {
-            docker image inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n "s/^$2=//p"
-          }
-          mongo_version=$(version "$mongo_src" MONGO_VERSION)
-          valkey_version=$(version "$valkey_src" VALKEY_VERSION)
-          [ -n "$mongo_version" ] && [ -n "$valkey_version" ]
-
-          # Same inputs, same tag, no rebuild
-          inputs=$(git rev-parse HEAD:patches HEAD:Dockerfile | sha256sum)
-          {
-            echo "mongo_image=$mongo_image"
-            echo "mongo_src=$mongo_src"
-            echo "valkey_src=$valkey_src"
-            echo "mongo_version=$mongo_version"
-            echo "valkey_version=$valkey_version"
-            echo "app_repo=$prefix/parapage"
-            echo "mongo_repo=$prefix/parapage-mongo"
-            echo "valkey_repo=$prefix/parapage-valkey"
-            echo "app=$prefix/parapage:$overleaf_version-${inputs::8}"
-            echo "mongo=$prefix/parapage-mongo:$mongo_version-$(cut -d: -f2 <<< "$mongo_src" | cut -c1-12)"
-            echo "valkey=$prefix/parapage-valkey:$valkey_version-$(cut -d: -f2 <<< "$valkey_src" | cut -c1-12)"
-          } | tee -a "$GITHUB_OUTPUT"
-
-      - name: Enforce MongoDB +1 major-version guardrail
+      - name: Check the step to this MongoDB version
+        run: ci/check-mongo-upgrade.sh "$MONGO_REPO:latest" "$MONGO_VERSION"
         env:
           BOOTSTRAP: ${{ inputs.bootstrap || github.event_name == 'pull_request' }}
-          PUBLISHED: ${{ steps.v.outputs.mongo_repo }}:latest
-          TARGET: ${{ steps.v.outputs.mongo_version }}
-        run: ci/check-mongo-upgrade.sh "$PUBLISHED" "$TARGET"
 
-      - name: Get or build the app image
-        env:
-          APP: ${{ steps.v.outputs.app }}
-          # Ties the package to this repository
-          BUILD_ARGS: --label org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-        run: |
-          set -euo pipefail
-          if docker pull -q "$APP"; then exit 0; fi
-          ci/build-app.sh "$APP"
+      - name: Build Overleaf, unless this version exists
+        run: docker pull -q "$APP" || ci/build-app.sh "$APP"
 
-      - name: Test the stack (login within 2 minutes, then every added feature)
+      - name: Install the browser tests
+        run: npm ci --prefix ci/e2e
+
+      - name: Test
+        run: ci/test-stack.sh "$APP" "$MONGO_SRC" "$VALKEY_SRC"
         env:
-          APP: ${{ steps.v.outputs.app }}
-          MONGO_SRC: ${{ steps.v.outputs.mongo_src }}
-          VALKEY_SRC: ${{ steps.v.outputs.valkey_src }}
           CHROME_PATH: /usr/bin/google-chrome
-        run: |
-          set -euo pipefail
-          npm ci --prefix ci/e2e
-          ci/test-stack.sh "$APP" "$MONGO_SRC" "$VALKEY_SRC"
 
-      - name: Publish in lockstep
+      - name: Publish
         if: github.event_name != 'pull_request'
-        env:
-          APP: ${{ steps.v.outputs.app }}
-          APP_REPO: ${{ steps.v.outputs.app_repo }}
-          MONGO: ${{ steps.v.outputs.mongo }}
-          MONGO_REPO: ${{ steps.v.outputs.mongo_repo }}
-          MONGO_SRC: ${{ steps.v.outputs.mongo_src }}
-          MONGO_VERSION: ${{ steps.v.outputs.mongo_version }}
-          VALKEY: ${{ steps.v.outputs.valkey }}
-          VALKEY_REPO: ${{ steps.v.outputs.valkey_repo }}
-          VALKEY_SRC: ${{ steps.v.outputs.valkey_src }}
-          VALKEY_VERSION: ${{ steps.v.outputs.valkey_version }}
         run: ci/publish.sh
 
-  # When Overleaf moved to another MongoDB line, put that in databases/Dockerfile,
-  # so that Dependabot follows it from there
   record:
+    name: Note the MongoDB version
     needs: build
-    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
-      - name: Record the MongoDB version
-        env:
-          IMAGE: ${{ needs.build.outputs.mongo_image }}
-        run: |
-          set -euo pipefail
-          sed -i "s|^FROM mongo:.*|FROM $IMAGE|" databases/Dockerfile
-          if git diff --quiet; then exit 0; fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Follow Overleaf to ${IMAGE%%@*}"
-          git push || echo "::warning::Could not push. Put 'FROM $IMAGE' in databases/Dockerfile."
+      - run: ci/record-mongo.sh
 
-  # Dependabot's updates merge themselves once everything above passed, but only
-  # plain version bumps. With any other change, a human decides.
   merge:
+    name: Merge Dependabot's update
     needs: build
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      startsWith(github.head_ref, 'dependabot/') &&
-      github.base_ref == github.event.repository.default_branch
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       actions: write
       contents: write
       pull-requests: write
     steps:
-      - name: Merge and publish
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.base_ref }} # The rules as they are, not as the update has them
+      - run: ci/merge-update.sh
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.html_url }}
           TESTED: ${{ github.event.pull_request.head.sha }}
-          BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          set -euo pipefail
-          files=$(gh pr diff "$PR" --name-only)
-          # Each changed line has to be a FROM or uses: line
-          other=$(gh pr diff "$PR" | grep -E '^[-+]' | grep -vE '^(---|\+\+\+) ' |
-            grep -vE '^[-+](FROM | *(- )?uses: )' || true)
-          if grep -qvE '^(Dockerfile|databases/Dockerfile|\.github/workflows/build\.yml)$' <<< "$files" || [ -n "$other" ]; then
-            echo "::notice::More than versions changed, so this needs a review"
-            exit 0
-          fi
-          gh pr merge "$PR" --squash --match-head-commit "$TESTED"
-          # GitHub starts no run for a merge by its own token, except when asked
-          gh workflow run build.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          BRANCH: ${{ github.base_ref }}
