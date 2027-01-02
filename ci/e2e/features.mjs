@@ -54,10 +54,12 @@ await step('create admin and log in', async () => {
   await page.goto(`${site}/launchpad`, { waitUntil: 'networkidle' })
   await page.locator('input[name=email]').first().fill(email)
   await page.locator('input[name=password]').first().fill(password)
+  // Moves on by itself once the account exists
   await Promise.all([
-    page.waitForResponse(r => r.request().method() === 'POST' && r.ok()),
+    page.waitForEvent('framenavigated'),
     page.locator('button[type=submit]').first().click(),
   ])
+  await page.waitForLoadState()
   await page.goto(`${site}/login`)
   if (page.url().includes('/login')) {
     await page.fill('input[name=email]', email)
